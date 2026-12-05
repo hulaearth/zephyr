@@ -1271,6 +1271,54 @@
 				status = "disabled";
 			};
 
+			lptim2: timers@56002400 {
+				compatible = "st,stm32u5-lptim", "st,stm32-lptim";
+				reg = <0x56002400 0x400>;
+				#address-cells = <1>;
+				#size-cells = <0>;
+				clocks = <&rcc STM32_CLOCK(APB4, 9)>;
+				resets = <&rctl STM32_RESET(APB4L, 9)>;
+				interrupts = <137 0>;
+				interrupt-names = "global";
+				status = "disabled";
+			};
+
+			lptim3: timers@56002800 {
+				compatible = "st,stm32u5-lptim", "st,stm32-lptim";
+				reg = <0x56002800 0x400>;
+				#address-cells = <1>;
+				#size-cells = <0>;
+				clocks = <&rcc STM32_CLOCK(APB4, 10)>;
+				resets = <&rctl STM32_RESET(APB4L, 10)>;
+				interrupts = <138 0>;
+				interrupt-names = "global";
+				status = "disabled";
+			};
+
+			lptim4: timers@56002c00 {
+				compatible = "st,stm32u5-lptim", "st,stm32-lptim";
+				reg = <0x56002c00 0x400>;
+				#address-cells = <1>;
+				#size-cells = <0>;
+				clocks = <&rcc STM32_CLOCK(APB4, 11)>;
+				resets = <&rctl STM32_RESET(APB4L, 11)>;
+				interrupts = <139 0>;
+				interrupt-names = "global";
+				status = "disabled";
+			};
+
+			lptim5: timers@56003000 {
+				compatible = "st,stm32u5-lptim", "st,stm32-lptim";
+				reg = <0x56003000 0x400>;
+				#address-cells = <1>;
+				#size-cells = <0>;
+				clocks = <&rcc STM32_CLOCK(APB4, 12)>;
+				resets = <&rctl STM32_RESET(APB4L, 12)>;
+				interrupts = <140 0>;
+				interrupt-names = "global";
+				status = "disabled";
+			};
+
 			rtc: rtc@56004000 {
 				compatible = "st,stm32-rtc";
 				reg = <0x56004000 0x400>;
