@@ -10,6 +10,15 @@
 #include <zephyr/pm/pm.h>
 #include <zephyr/sys/util.h>
 #include <zephyr/pm/stm32n6_retained_stop.h>
+#ifdef CONFIG_STM32_LPTIM_N6_COMPARE_CLOCK
+#include <stm32_ll_lptim.h>
+
+/* The hardware STOP flag distinguishes a real entry from a skipped WFI. */
+static volatile struct {
+	uint32_t entries;
+	uint32_t compare_pending;
+} lptim_compare_stop_trace __used;
+#endif
 
 #include <stm32_ll_bus.h>
 #include <stm32_ll_cortex.h>
@@ -534,5 +543,11 @@ void pm_state_set(enum pm_state state, uint8_t substate_id)
 		retained_stop_fail_stop();
 	}
 
+#ifdef CONFIG_STM32_LPTIM_N6_COMPARE_CLOCK
+	lptim_compare_stop_trace.entries++;
+	if (LL_LPTIM_IsActiveFlag_CC1(LPTIM1)) {
+		lptim_compare_stop_trace.compare_pending++;
+	}
+#endif
 	arch_pm_state_set_finish(key);
 }
