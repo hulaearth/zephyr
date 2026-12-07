@@ -21,6 +21,12 @@
 			status = "disabled";
 		};
 
+		lcd0: lcd@40070000 {
+			compatible = "ti,mspm0-lcd";
+			reg = <0x40070000 0x2000>;
+			status = "disabled";
+		};
+
 		timg0: timg0@40084000 {
 			compatible = "ti,mspm0-timer";
 			reg = <0x40084000 0x2000>;
@@ -83,12 +89,80 @@
 				channels = <2>;
 				status = "disabled";
 			};
+
+			pwmg8: pwmg8 {
+				compatible = "ti,mspm0-timer-pwm";
+				#pwm-cells = <3>;
+				status = "disabled";
+			};
 		};
 
 		iwdt: iwdt@40095300 {
 			compatible = "ti,mspm0-iwdt";
 			reg = <0x40095300 0x100>;
 			clock-frequency = <32768>;
+			status = "disabled";
+		};
+
+		i2c1: i2c@400f2000 {
+			compatible = "ti,mspm0-i2c";
+			reg = <0x400f2000 0x2000>;
+			clocks = <&ckm MSPM0_CLOCK_ULPCLK>;
+			clock-frequency = <I2C_BITRATE_STANDARD>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+			interrupts = <25 0>;
+			status = "disabled";
+		};
+
+		i2c2: i2c@400f4000 {
+			compatible = "ti,mspm0-i2c";
+			reg = <0x400f4000 0x2000>;
+			clocks = <&ckm MSPM0_CLOCK_ULPCLK>;
+			clock-frequency = <I2C_BITRATE_STANDARD>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+			interrupts = <26 0>;
+			status = "disabled";
+		};
+
+		uart2: uart@40100000 {
+			compatible = "ti,mspm0-uart";
+			reg = <0x40100000 0x2000>;
+			interrupts = <13 0>;
+			current-speed = <9600>;
+			clocks = <&ckm MSPM0_CLOCK_ULPCLK>;
+			clk-div = <1>;
+			status = "disabled";
+		};
+
+		uart3: uart@40102000 {
+			compatible = "ti,mspm0-uart";
+			reg = <0x40102000 0x2000>;
+			interrupts = <14 0>;
+			current-speed = <9600>;
+			clocks = <&ckm MSPM0_CLOCK_ULPCLK>;
+			clk-div = <1>;
+			status = "disabled";
+		};
+
+		uart4: uart@40104000 {
+			compatible = "ti,mspm0-uart";
+			reg = <0x40104000 0x2000>;
+			interrupts = <3 0>;
+			current-speed = <9600>;
+			clocks = <&ckm MSPM0_CLOCK_ULPCLK>;
+			clk-div = <1>;
+			status = "disabled";
+		};
+
+		uart1: uart@4010a000 {
+			compatible = "ti,mspm0-uart";
+			reg = <0x4010a000 0x2000>;
+			interrupts = <16 0>;
+			current-speed = <9600>;
+			clocks = <&ckm MSPM0_CLOCK_ULPCLK>;
+			clk-div = <1>;
 			status = "disabled";
 		};
 
@@ -124,6 +198,12 @@
 				compatible = "ti,mspm0-timer-counter";
 				resolution = <16>;
 				channels = <4>;
+				status = "disabled";
+			};
+
+			pwma0: pwma0 {
+				compatible = "ti,mspm0-timer-pwm";
+				#pwm-cells = <3>;
 				status = "disabled";
 			};
 		};

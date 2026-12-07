@@ -28,6 +28,12 @@ set(esp32s3_devkitm/esp32s3/procpu_DEPRECATED
 set(esp32s3_devkitm/esp32s3/appcpu_DEPRECATED
     esp32s3_devkitc/esp32s3/appcpu
 )
+set(rak3112/esp32s3/procpu_DEPRECATED
+    rak3212/esp32s3/procpu
+)
+set(rak3112/esp32s3/appcpu_DEPRECATED
+    rak3212/esp32s3/appcpu
+)
 set(ubx_evk_iris_w1_fidelex/rw612_DEPRECATED
     ubx_evk_iris_w1@fidelix/rw612
 )
@@ -48,6 +54,12 @@ set(bl54l15u_dvk/nrf54l15/cpuapp_DEPRECATED
 )
 set(bl54l15u_dvk/nrf54l15/cpuflpr_DEPRECATED
     bl54l15_dvk/nrf54l15/cpuflpr
+)
+set(adafruit_feather_esp32/esp32/procpu_DEPRECATED
+    adafruit_feather_esp32_v2/esp32/procpu
+)
+set(adafruit_feather_esp32/esp32/appcpu_DEPRECATED
+    adafruit_feather_esp32_v2/esp32/appcpu
 )
 set(elemrv/elemrv_n_DEPRECATED
     elemrv_flask_n
@@ -144,4 +156,16 @@ set(adp_xc7k/ae350_DEPRECATED
 )
 set(adp_xc7k/ae350/clic_DEPRECATED
     adp_xc7k/ae350_d23/clic
+)
+set(stm32h7_renode_reference_board_DEPRECATED
+    stm32h7_renode_reference_platform
+)
+set(stm32h7_renode_reference_board/stm32h753xx_DEPRECATED
+    stm32h7_renode_reference_platform/stm32h753xx
+)
+set(rak11720/apollo3_blue_DEPRECATED
+    rak11722/apollo3_blue
+)
+set(rak11720_DEPRECATED
+    rak11722
 )

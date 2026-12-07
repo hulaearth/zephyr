@@ -671,7 +671,7 @@ static bool adv_rpa_expired(struct bt_le_ext_adv *adv)
 	}
 #endif
 
-	return keep_rpa;
+	return !keep_rpa;
 }
 #endif /* defined(CONFIG_BT_PRIVACY) */
 
@@ -744,10 +744,7 @@ static void connected(struct bt_conn *conn, uint8_t err)
 	}
 
 	if (info.role == BT_CONN_ROLE_CENTRAL) {
-		if (default_conn != NULL) {
-			bt_conn_unref(default_conn);
-		}
-
+		bt_conn_drop(&default_conn);
 		default_conn = bt_conn_ref(conn);
 	} else if (info.role == BT_CONN_ROLE_PERIPHERAL) {
 		if (default_conn == NULL) {
@@ -1414,7 +1411,7 @@ static int cmd_hci_cmd(const struct shell *sh, size_t argc, char *argv[])
 		net_buf_add_mem(buf, hex_data, len);
 	}
 
-	err = bt_hci_cmd_send_sync(BT_OP(ogf, ocf), buf, &rsp);
+	err = bt_hci_cmd_send_sync(BT_OP(ogf, ocf), net_buf_take_plain(&buf), &rsp);
 	if (err) {
 		shell_error(sh, "HCI command failed (err %d)", err);
 		return err;
@@ -2030,7 +2027,7 @@ void set_ad_name_complete(struct bt_data *ad, const char *name)
 {
 	ad->type = BT_DATA_NAME_COMPLETE;
 	ad->data_len = strlen(name);
-	ad->data = name;
+	ad->data = (const uint8_t *)name;
 }
 
 void set_ad_device_name_complete(struct bt_data *ad)
@@ -2457,7 +2454,7 @@ static int cmd_adv_data(const struct shell *sh, size_t argc, char *argv[])
 
 			len = strlen(arg);
 			memcpy(&hex_data[hex_data_len], arg, len);
-			name_value = &hex_data[hex_data_len];
+			name_value = (const char *)&hex_data[hex_data_len];
 
 			set_ad_name_complete(&data[*data_len], name_value);
 
@@ -3940,11 +3937,8 @@ static int cmd_select(const struct shell *sh, size_t argc, char *argv[])
 		return -ENOEXEC;
 	}
 
-	if (default_conn) {
-		bt_conn_unref(default_conn);
-	}
-
-	default_conn = conn;
+	bt_conn_drop(&default_conn);
+	default_conn = bt_conn_take(&conn);
 
 	shell_print(sh, "Selected conn is now: %s", bt_addr_le_str(&addr));
 

@@ -25,16 +25,22 @@
 		adc0: adc@40000000 {
 			compatible = "ti,mspm0-adc12";
 			reg = <0x40000000 0x2000>;
+			clocks = <&ckm MSPM0_CLOCK_ULPCLK>;
+			max-result-reg = <12>;
 			interrupts = <4 0>;
 			#io-channel-cells = <1>;
+			ti,num-channels = <16>;
 			status = "disabled";
 		};
 
 		adc1: adc@40002000 {
 			compatible = "ti,mspm0-adc12";
 			reg = <0x40002000 0x2000>;
+			clocks = <&ckm MSPM0_CLOCK_ULPCLK>;
+			max-result-reg = <12>;
 			interrupts = <5 0>;
 			#io-channel-cells = <1>;
+			ti,num-channels = <16>;
 			status = "disabled";
 		};
 
@@ -62,6 +68,17 @@
 				channels = <2>;
 				status = "disabled";
 			};
+		};
+
+		i2c1: i2c@400f2000 {
+			compatible = "ti,mspm0-i2c";
+			reg = <0x400f2000 0x2000>;
+			clocks = <&ckm MSPM0_CLOCK_ULPCLK>;
+			clock-frequency = <I2C_BITRATE_STANDARD>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+			interrupts = <25 0>;
+			status = "disabled";
 		};
 
 		uart1: uart@40100000 {

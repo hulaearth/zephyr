@@ -80,7 +80,7 @@ assignments are identical for both modules.
 
 The OpenThread Border Router is a Wi-Fi + Thread application. It combines the
 Wi-Fi/Bluetooth M.2 shield (``nxp_m2_2ll_wifi_bt``) with this 802.15.4 RCP
-shield (``nxp_m2_2el_2ll_ieee802154``), and requires the RCP host overlay plus
+shield (``nxp_m2_2el_2ll_ieee802154``), and requires the RCP host extra config file plus
 the board-specific and module-specific configuration fragments.
 
 To build for the MIMXRT1060-EVK Rev-C with an IW612 (Murata 2EL) module:
@@ -91,7 +91,7 @@ To build for the MIMXRT1060-EVK Rev-C with an IW612 (Murata 2EL) module:
        -d build_mimxrt1060_evk/border_router_iw612 \
        --shield "nxp_m2_2ll_wifi_bt nxp_m2_2el_2ll_ieee802154" \
        zephyr/samples/net/openthread/border_router \
-       -- -DEXTRA_CONF_FILE="overlay-ot-rcp-host-wifi-nxp.conf \
+       -- -DEXTRA_CONF_FILE="ot-rcp-host-wifi-nxp.conf \
        boards/mimxrt1060_evk_mimxrt1062_qspi_C/mimxrt1060_evk_mimxrt1062_qspi_C.conf \
        boards/mimxrt1060_evk_mimxrt1062_qspi_C/mimxrt1060_evkc_iw612.conf"
 
@@ -104,13 +104,13 @@ IW610 module fragment instead:
        -d build_mimxrt1060_evk/border_router_iw610 \
        --shield "nxp_m2_2ll_wifi_bt nxp_m2_2el_2ll_ieee802154" \
        zephyr/samples/net/openthread/border_router \
-       -- -DEXTRA_CONF_FILE="overlay-ot-rcp-host-wifi-nxp.conf \
+       -- -DEXTRA_CONF_FILE="ot-rcp-host-wifi-nxp.conf \
        boards/mimxrt1060_evk_mimxrt1062_qspi_C/mimxrt1060_evk_mimxrt1062_qspi_C.conf \
        boards/mimxrt1060_evk_mimxrt1062_qspi_C/mimxrt1060_evkc_iw610.conf"
 
 The configuration fragments passed via ``EXTRA_CONF_FILE`` are applied in order:
 
-- ``overlay-ot-rcp-host-wifi-nxp.conf``: base OpenThread RCP host + NXP Wi-Fi
+- ``ot-rcp-host-wifi-nxp.conf``: base OpenThread RCP host + NXP Wi-Fi
   configuration (originally tuned for RW610).
 - ``boards/mimxrt1060_evk_mimxrt1062_qspi_C/mimxrt1060_evk_mimxrt1062_qspi_C.conf``:
   RT1060 EVKC overrides for the M.2 IW612/IW610 RCP setup (disables RW610
@@ -123,6 +123,27 @@ The configuration fragments passed via ``EXTRA_CONF_FILE`` are applied in order:
    The shield selects the HDLC RCP SPI interface and enables OpenThread L2 by
    default. The host SPI controller pinmux and GPIO assignments are provided by
    the board-specific overlay in ``boards/<board>.overlay``.
+
+RCP Bring-up
+************
+
+The IW612/IW610 firmware, which also runs the IEEE 802.15.4 radio, is uploaded
+over the Bluetooth H:4 UART by the NXP HCI driver when the HCI transport is
+opened. The RCP SPI interface is built with
+:kconfig:option:`CONFIG_HDLC_RCP_IF_SPI_DEFERRED_INIT` and is started by the
+shield code (:kconfig:option:`CONFIG_SHIELD_NXP_M2_IEEE802154_RCP_START`,
+enabled by default), so no application code is needed:
+
+- at boot, before ``main()``, the HCI transport is opened and closed to upload
+  the firmware;
+- a dedicated thread then waits
+  :kconfig:option:`CONFIG_SHIELD_NXP_M2_IEEE802154_RCP_START_DELAY`, drives the
+  ``nxp-m2-spi-enable-gpios`` line of the ``zephyr,user`` node, if any, to
+  route the IEEE 802.15.4 SPI lines, initializes the HDLC RCP interface and
+  brings the OpenThread interface up.
+
+Applications that use Bluetooth, such as Matter, call ``bt_enable()`` as usual;
+the firmware is not uploaded again.
 
 Pin Assignments (MIMXRT1060-EVK Rev-C)
 **************************************
@@ -151,6 +172,10 @@ On the MIMXRT1060-EVK Rev-C the RCP link uses LPSPI4 with the following signals:
    * - SPI INT
      - GPIO_B0_04 (GPIO2.04)
      - RCP host interrupt, active low
+   * - SPI enable
+     - PCAL6408A (LPI2C1, address 0x20) pin 0
+     - Routes the RCP SPI lines to the M.2 connector, driven by the shield
+       code through ``nxp-m2-spi-enable-gpios`` of the ``zephyr,user`` node
 
 .. note::
    The board overlay disables the LCD interface (``&lcdif``) to free the

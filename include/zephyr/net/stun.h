@@ -50,6 +50,10 @@ extern "C" {
 #define STUN_INTEGRITY_SHA256_MIN_LEN 16U
 /** Length of a MESSAGE-INTEGRITY-SHA256 value that is not truncated. */
 #define STUN_INTEGRITY_SHA256_MAX_LEN 32U
+/** Length of the key of a long-term credential, an MD5 hash. */
+#define STUN_LONG_TERM_KEY_LEN        16U
+/** Length of the key of a long-term credential with the SHA-256 password algorithm. */
+#define STUN_LONG_TERM_KEY_SHA256_LEN 32U
 
 /**
  * Longest USERNAME, SOFTWARE, REALM, NONCE or ERROR-CODE reason phrase the
@@ -392,6 +396,52 @@ int stun_verify_integrity_sha256(const struct stun_msg *msg, const uint8_t *key,
 				 size_t min_len);
 
 /**
+ * @brief Compute the key of a long-term credential
+ *
+ * The key is MD5(username ":" realm ":" password) (@rfc{8489,section-9.2.2}), the
+ * one a server uses unless it names another password algorithm. It is the key of
+ * stun_add_integrity(), stun_add_integrity_sha256(), stun_finish() and the
+ * functions that verify. Takes @kconfig{CONFIG_PSA_WANT_ALG_MD5}.
+ *
+ * @param username User name, at most @ref STUN_USERNAME_MAX_LEN bytes, already
+ *        processed with the OpaqueString profile (@rfc{8265}).
+ * @param realm Realm the server gave in REALM, at most @ref STUN_TEXT_MAX_LEN
+ *        bytes, processed the same way.
+ * @param password Password, processed the same way.
+ * @param[out] key The key.
+ *
+ * @retval 0 Success.
+ * @retval -EINVAL NULL argument, or a string that is not well-formed UTF-8
+ *         (@rfc{3629,section-4}) or is longer than its limit.
+ * @retval -EIO The cryptographic backend failed, or has no MD5.
+ */
+int stun_long_term_key(const char *username, const char *realm, const char *password,
+		       uint8_t key[STUN_LONG_TERM_KEY_LEN]);
+
+/**
+ * @brief Compute the key of a long-term credential with the SHA-256 password algorithm
+ *
+ * The key is SHA-256(username ":" realm ":" password) (@rfc{8489,section-18.5.1.2}),
+ * the one to use when the server and the client agree on that algorithm with
+ * PASSWORD-ALGORITHMS and PASSWORD-ALGORITHM (@rfc{8489,section-9.2}). It is used
+ * as the key of stun_long_term_key() is.
+ *
+ * @param username User name, at most @ref STUN_USERNAME_MAX_LEN bytes, already
+ *        processed with the OpaqueString profile (@rfc{8265}).
+ * @param realm Realm the server gave in REALM, at most @ref STUN_TEXT_MAX_LEN
+ *        bytes, processed the same way.
+ * @param password Password, processed the same way.
+ * @param[out] key The key.
+ *
+ * @retval 0 Success.
+ * @retval -EINVAL NULL argument, or a string that is not well-formed UTF-8
+ *         (@rfc{3629,section-4}) or is longer than its limit.
+ * @retval -EIO The cryptographic backend failed, or has no SHA-256.
+ */
+int stun_long_term_key_sha256(const char *username, const char *realm, const char *password,
+			      uint8_t key[STUN_LONG_TERM_KEY_SHA256_LEN]);
+
+/**
  * @brief Verify FINGERPRINT
  *
  * Recomputes the CRC-32 of the message ahead of FINGERPRINT, XORs it with
@@ -528,8 +578,8 @@ int stun_add_attr(struct stun_builder *builder, uint16_t attr_type, const uint8_
  *        UTF-8 characters.
  *
  * @retval 0 Success.
- * @retval -EINVAL @p builder or @p sw is NULL, or @p sw has a UTF-8 sequence with a bad lead
- *         or continuation byte or is longer than @ref STUN_TEXT_MAX_CHARS characters.
+ * @retval -EINVAL @p builder or @p sw is NULL, or @p sw is not well-formed UTF-8
+ *         (@rfc{3629,section-4}) or is longer than @ref STUN_TEXT_MAX_CHARS characters.
  * @retval -EPERM A closing attribute has been added already.
  * @retval -EMSGSIZE The attribute does not fit, or an earlier call ran out of room.
  * @retval -EIO An earlier HMAC failed in the PSA backend.
@@ -544,8 +594,8 @@ int stun_add_software(struct stun_builder *builder, const char *sw);
  *        processed with the OpaqueString profile (@rfc{8265}).
  *
  * @retval 0 Success.
- * @retval -EINVAL @p builder or @p username is NULL, or @p username is longer than
- *         @ref STUN_USERNAME_MAX_LEN bytes.
+ * @retval -EINVAL @p builder or @p username is NULL, or @p username is not well-formed UTF-8
+ *         (@rfc{3629,section-4}) or is longer than @ref STUN_USERNAME_MAX_LEN bytes.
  * @retval -EPERM A closing attribute has been added already.
  * @retval -EMSGSIZE The attribute does not fit, or an earlier call ran out of room.
  * @retval -EIO An earlier HMAC failed in the PSA backend.
@@ -623,8 +673,8 @@ int stun_add_use_candidate(struct stun_builder *builder);
  *        characters; NULL for none.
  *
  * @retval 0 Success.
- * @retval -EINVAL @p builder is NULL, @p code is outside 300 to 699, or @p reason has a UTF-8
- *         sequence with a bad lead or continuation byte or is longer than
+ * @retval -EINVAL @p builder is NULL, @p code is outside 300 to 699, or @p reason is not
+ *         well-formed UTF-8 (@rfc{3629,section-4}) or is longer than
  *         @ref STUN_TEXT_MAX_CHARS characters.
  * @retval -EPERM A closing attribute has been added already.
  * @retval -EMSGSIZE The attribute does not fit, or an earlier call ran out of room.
@@ -809,6 +859,250 @@ int stun_finish(struct stun_builder *builder, const uint8_t *key, size_t key_len
  * @retval -EIO An earlier HMAC failed in the PSA backend.
  */
 int stun_finish_plain(struct stun_builder *builder);
+
+/**
+ * @name Binding transaction
+ *
+ * One Binding request to a STUN server and its response, which tells the
+ * transport address the server sees the request come from (@rfc{8489,section-6},
+ * @rfc{8489,section-12}). The transaction does no I/O and reads no clock: the
+ * caller sends what it is told to send, feeds in what it receives, and says what
+ * time it is. Available with @kconfig{CONFIG_STUN_CLIENT}.
+ * @{
+ */
+
+/** Size of the buffer a transaction keeps its request in. */
+#define STUN_BINDING_REQUEST_SIZE 128U
+
+/** What the caller of a transaction has to do next. */
+enum stun_txn_action {
+	/** Nothing: the call was refused. */
+	STUN_TXN_NONE = 0,
+	/** Send stun_txn_step::tx to the server, then call stun_binding_next_step() again. */
+	STUN_TXN_SEND,
+	/** Nothing to do before stun_txn_step::wait_until_ms. */
+	STUN_TXN_WAIT,
+	/** The transaction has succeeded. */
+	STUN_TXN_DONE,
+	/** The transaction has failed. */
+	STUN_TXN_FAILED,
+};
+
+/** One step of a transaction, filled in for the caller. */
+struct stun_txn_step {
+	/** What to do. */
+	enum stun_txn_action action;
+	/** The datagram to send, owned by the transaction; set with @ref STUN_TXN_SEND. */
+	const uint8_t *tx;
+	/** Its length. */
+	size_t tx_len;
+	/** When to call again, on the caller's millisecond clock; set with @ref STUN_TXN_WAIT. */
+	uint32_t wait_until_ms;
+};
+
+/** State of a Binding transaction. */
+enum stun_binding_state {
+	/** Not started. */
+	STUN_BINDING_IDLE = 0,
+	/** Request sent, no answer yet. */
+	STUN_BINDING_IN_FLIGHT,
+	/** Answered: stun_binding::mapped is valid. */
+	STUN_BINDING_DONE,
+	/** Failed: see stun_binding::fail. */
+	STUN_BINDING_FAILED,
+};
+
+/** Why a Binding transaction failed. */
+enum stun_binding_fail {
+	/** It has not failed. */
+	STUN_BINDING_FAIL_NONE = 0,
+	/** The server did not answer. */
+	STUN_BINDING_FAIL_TIMEOUT,
+	/** The server answered with an error response; see stun_binding::error_code. */
+	STUN_BINDING_FAIL_ERROR_RESPONSE,
+	/**
+	 * The server's response cannot be used: it has a comprehension-required
+	 * attribute nobody understands, or no address this build can represent.
+	 */
+	STUN_BINDING_FAIL_BAD_RESPONSE,
+};
+
+/**
+ * @brief Retransmission timer of a request
+ *
+ * The schedule of @rfc{8489,section-6.2.1} for a request sent over UDP: the
+ * transmissions made and the time of the next one. For a transaction the
+ * caller runs itself, such as a request built with the codec; the Binding
+ * transaction has one inside. The members are for reading.
+ */
+struct stun_txn_timer {
+	/**
+	 * When to call stun_txn_timer_refresh() again, on the caller's millisecond clock.
+	 * Meaningless once stun_txn_timer_refresh() has returned @ref STUN_TXN_TIMER_TIMEOUT.
+	 */
+	uint32_t deadline_ms;
+	/** Transmissions made so far, the first one included. */
+	uint8_t attempt;
+};
+
+/** What stun_txn_timer_refresh() tells the caller to do. */
+enum stun_txn_timer_event {
+	/** Wait until stun_txn_timer::deadline_ms. */
+	STUN_TXN_TIMER_WAIT = 0,
+	/** Send the request again. */
+	STUN_TXN_TIMER_RETRANSMIT,
+	/** Give up: the wait after the last transmission is over. */
+	STUN_TXN_TIMER_TIMEOUT,
+};
+
+/**
+ * @brief Start the retransmission timer of a request
+ *
+ * Counts the first transmission, made at @p now_ms, and sets the deadline of
+ * the next one. The initial timeout, the number of transmissions and the wait
+ * after the last one are those of @kconfig{CONFIG_STUN_RTO_MS},
+ * @kconfig{CONFIG_STUN_MAX_TRANSMITS} and @kconfig{CONFIG_STUN_FINAL_WAIT_RTO}.
+ *
+ * @param[out] timer Timer, not NULL.
+ * @param now_ms The caller's millisecond clock; it may wrap around.
+ */
+void stun_txn_timer_start(struct stun_txn_timer *timer, uint32_t now_ms);
+
+/**
+ * @brief Ask the retransmission timer what to do now
+ *
+ * Before the deadline nothing changes. At or after it the timer counts one
+ * more transmission, made at @p now_ms, and moves the deadline: a caller that
+ * comes late moves the rest of the schedule with it. Once the wait after the
+ * last transmission is over, the call returns @ref STUN_TXN_TIMER_TIMEOUT and
+ * the timer is finished: start it again with stun_txn_timer_start() before the
+ * next call.
+ *
+ * @param[in,out] timer Timer started with stun_txn_timer_start(), not NULL.
+ * @param now_ms The caller's millisecond clock.
+ *
+ * @retval STUN_TXN_TIMER_WAIT Nothing to do before stun_txn_timer::deadline_ms.
+ * @retval STUN_TXN_TIMER_RETRANSMIT Send the request again.
+ * @retval STUN_TXN_TIMER_TIMEOUT The request got no answer, or the timer was
+ *         not started.
+ */
+enum stun_txn_timer_event stun_txn_timer_refresh(struct stun_txn_timer *timer, uint32_t now_ms);
+
+/**
+ * @brief A Binding transaction
+ *
+ * Zero it before the first stun_binding_start(). The members are for reading.
+ *
+ * The library keeps nothing of a transaction outside this structure. Zeroing
+ * it abandons a transaction that is in flight and makes the structure ready for
+ * stun_binding_start() again.
+ */
+struct stun_binding {
+	/** State. */
+	enum stun_binding_state state;
+	/** Why it failed, in @ref STUN_BINDING_FAILED. */
+	enum stun_binding_fail fail;
+	/** Error code of the server's error response, 0 if it carried none. */
+	uint16_t error_code;
+	/** The address the server sees, in @ref STUN_BINDING_DONE. */
+	struct net_sockaddr_storage mapped;
+
+	/** @cond INTERNAL_HIDDEN */
+	struct net_sockaddr_storage server;
+	uint8_t req[STUN_BINDING_REQUEST_SIZE];
+	size_t req_len;
+	struct stun_txn_timer timer;
+	/** @endcond */
+};
+
+/**
+ * @brief Start a Binding transaction
+ *
+ * Builds the request, with SOFTWARE if asked for and with FINGERPRINT, and
+ * returns its first transmission in @p step.
+ *
+ * @param[in,out] b Transaction; not one that is in flight.
+ * @param server Address and port of the STUN server.
+ * @param txid Transaction id, from a cryptographically secure random
+ *        generator (@rfc{8489,section-5}).
+ * @param software Value of the SOFTWARE attribute, which a request should
+ *        carry (@rfc{8489,section-6.1}); NULL to send none.
+ * @param now_ms Current time on a millisecond clock of the caller's choice,
+ *        which may wrap around.
+ * @param[out] step Receives the first step, @ref STUN_TXN_SEND.
+ *
+ * @retval 0 Success.
+ * @retval -EINVAL NULL argument, a server without a port or with the unspecified
+ *         address, or a @p software the SOFTWARE attribute cannot carry.
+ * @retval -EAFNOSUPPORT The server address is neither IPv4 nor IPv6, or the
+ *         stack of its family is not enabled.
+ * @retval -EMSGSIZE @p software does not fit the request buffer.
+ * @retval -EALREADY The transaction is in flight.
+ */
+int stun_binding_start(struct stun_binding *b, const struct net_sockaddr *server,
+		       const uint8_t txid[STUN_TXID_SIZE], const char *software, uint32_t now_ms,
+		       struct stun_txn_step *step);
+
+/**
+ * @brief Let time pass in a Binding transaction
+ *
+ * Call it after sending what a step asked for, and when the time a
+ * @ref STUN_TXN_WAIT step named has come. Retransmissions follow the schedule
+ * of @rfc{8489,section-6.2.1}; each interval is counted from the transmission
+ * before it, so a call that comes late moves the rest of the schedule with it.
+ *
+ * @param[in,out] b Transaction.
+ * @param now_ms Current time, on the clock given to stun_binding_start().
+ * @param[out] step Receives the next step.
+ *
+ * @retval 0 Success.
+ * @retval -EINVAL NULL argument.
+ * @retval -EPERM The transaction was never started.
+ */
+int stun_binding_next_step(struct stun_binding *b, uint32_t now_ms, struct stun_txn_step *step);
+
+/**
+ * @brief Tell whether a datagram answers a Binding transaction
+ *
+ * A cheap check for routing on a socket shared with other traffic: a STUN
+ * message that is a Binding response and carries the transaction id.
+ *
+ * @param b Transaction.
+ * @param buf Datagram.
+ * @param len Its length.
+ *
+ * @return true if the datagram is a response to this transaction's request.
+ */
+bool stun_binding_is_response(const struct stun_binding *b, const uint8_t *buf, size_t len);
+
+/**
+ * @brief Offer a received datagram to a Binding transaction
+ *
+ * The datagram is taken for the server's answer only if it is a Binding
+ * response with the transaction id, comes from the server's address and port,
+ * is well-formed, and has a correct FINGERPRINT if it has one. Anything else
+ * is ignored and the transaction goes on waiting: a datagram from elsewhere can
+ * neither end it nor plant an address.
+ *
+ * The server's answer ends the transaction, in @ref STUN_BINDING_DONE or in
+ * @ref STUN_BINDING_FAILED (@rfc{8489,section-6.3.3}, @rfc{8489,section-6.3.4}).
+ *
+ * @param[in,out] b Transaction.
+ * @param from Where the datagram came from.
+ * @param buf Datagram.
+ * @param len Its length.
+ *
+ * @retval 0 The datagram was the server's answer; see stun_binding::state.
+ * @retval -ENOENT Not a response to this transaction.
+ * @retval -EACCES Not from the server.
+ * @retval -EBADMSG Malformed, or its FINGERPRINT is wrong.
+ * @retval -EALREADY The transaction is not in flight.
+ * @retval -EINVAL NULL argument.
+ */
+int stun_binding_on_datagram(struct stun_binding *b, const struct net_sockaddr *from,
+			     const uint8_t *buf, size_t len);
+
+/** @} */
 
 #ifdef __cplusplus
 }

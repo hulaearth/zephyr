@@ -16,6 +16,7 @@ LOG_MODULE_REGISTER(net_test, CONFIG_NET_IPV6_LOG_LEVEL);
 #include <errno.h>
 #include <zephyr/linker/sections.h>
 #include <zephyr/random/random.h>
+#include <zephyr/sys/byteorder.h>
 
 #include <zephyr/ztest.h>
 
@@ -1050,6 +1051,8 @@ ZTEST(net_ipv6, test_send_neighbor_discovery)
 		.fn = expect_nd_ns,
 		.user_data = &ctx
 	};
+	struct net_stats_ip ipv6_stats_before = { 0 };
+	struct net_stats_ip ipv6_stats_after = { 0 };
 	enum net_verdict verdict;
 	struct net_nbr *nbr;
 	struct k_mem_slab *tx;
@@ -1070,6 +1073,10 @@ ZTEST(net_ipv6, test_send_neighbor_discovery)
 
 	avail_buf_count = atomic_get(&tx_data->avail_count);
 	avail_pkt_count = k_mem_slab_num_free_get(tx);
+
+	zassert_ok(net_mgmt(NET_REQUEST_STATS_GET_IPV6, NULL, &ipv6_stats_before,
+			    sizeof(ipv6_stats_before)),
+		   "Failed to retrieve stats");
 
 	verdict = send_msg(&my_addr, &test_router_addr);
 	zassert_equal(verdict, NET_OK, "Packet was dropped (%d)", verdict);
@@ -1107,6 +1114,16 @@ ZTEST(net_ipv6, test_send_neighbor_discovery)
 	/* Packet count should be 4 as we sent one more packet. */
 	zassert_equal(atomic_get(&pkt_num), 4, "Unexpected number of packets sent (%ld)",
 		      atomic_get(&pkt_num));
+
+	/* A packet that waited for the neighbor is counted once, when it is
+	 * sent, so the counter matches the packets the driver got.
+	 */
+	zassert_ok(net_mgmt(NET_REQUEST_STATS_GET_IPV6, NULL, &ipv6_stats_after,
+			    sizeof(ipv6_stats_after)),
+		   "Failed to retrieve stats");
+	zexpect_equal(ipv6_stats_after.sent - ipv6_stats_before.sent, atomic_get(&pkt_num),
+		      "IPv6 sent count %u differs from packets sent %ld",
+		      ipv6_stats_after.sent - ipv6_stats_before.sent, atomic_get(&pkt_num));
 
 	/* If there are anything pending by the NS reply timer, then
 	 * 1 is returned. A pending timer does not imply that a TX packet or
@@ -1610,8 +1627,8 @@ static struct k_mutex *nbr_rm_sender_waits_on(void)
 
 /* Earlier tests take the interface down and up, which restarts duplicate
  * address detection. When it succeeds, dad_timeout() removes the neighbor
- * entry for the address on the system work queue, and the neighbor lock it
- * takes for that would be handed over ahead of the sender. Once no address
+ * entry for the address on the work queue running the stack's timers, and the
+ * neighbor lock it takes for that would be handed over ahead of the sender. Once no address
  * is tentative, that work has run.
  */
 static bool wait_for_dad_done(struct net_if *iface, int32_t timeout_ms)
@@ -1772,6 +1789,37 @@ ZTEST(net_ipv6, test_prefix_timeout)
 	prefix = net_if_ipv6_prefix_lookup(TEST_NET_IF, &addr, len);
 	zassert_is_null(prefix, "Prefix %s/%d should have expired",
 			net_sprint_ipv6_addr(&addr), len);
+}
+
+/* A prefix that expires after IPv6 was turned off on the interface must not
+ * leave the interface locked.
+ */
+ZTEST(net_ipv6, test_prefix_timeout_ipv6_off)
+{
+	struct net_if_ipv6_prefix *prefix;
+	struct net_in6_addr addr = { { { 0x20, 1, 0x0d, 0xb8, 44, 0, 0, 0,
+				     0, 0, 0, 0, 0, 0, 0, 0 } } };
+	struct net_if *iface = TEST_NET_IF;
+	uint32_t lifetime = 1U;
+	int len = 64;
+	int ret;
+
+	prefix = net_if_ipv6_prefix_add(iface, &addr, len, lifetime);
+	zassert_not_null(prefix, "Cannot get prefix");
+
+	net_if_ipv6_prefix_set_lf(prefix, false);
+	net_if_ipv6_prefix_set_timer(prefix, lifetime);
+
+	net_if_flag_clear(iface, NET_IF_IPV6);
+	k_sleep(K_SECONDS(lifetime * 2U));
+	net_if_flag_set(iface, NET_IF_IPV6);
+
+	ret = k_mutex_lock(&iface->lock, K_MSEC(100));
+	zassert_ok(ret, "Interface left locked after the prefix expired");
+	k_mutex_unlock(&iface->lock);
+
+	zexpect_is_null(net_if_ipv6_prefix_lookup(iface, &addr, len),
+			"Prefix %s/%d should have expired", net_sprint_ipv6_addr(&addr), len);
 }
 
 ZTEST(net_ipv6, test_prefix_timeout_long)
@@ -2057,6 +2105,51 @@ ZTEST(net_ipv6, test_rs_after_iface_up_carrier_delayed)
 ZTEST(net_ipv6, test_rs_after_carrier_toggle)
 {
 	verify_rs_on_iface_event(test_iface_carrier_off_on);
+}
+
+static bool rs_retry_tx(struct net_pkt *pkt, void *user_data)
+{
+	ARG_UNUSED(pkt);
+	ARG_UNUSED(user_data);
+
+	/* No router answers the solicitations. */
+	return true;
+}
+
+/* Router Solicitations started on two interfaces at the same time expire in
+ * the same timer run, and both interfaces must solicit again.
+ */
+ZTEST(net_ipv6, test_rs_retry_on_every_expired_iface)
+{
+	static struct test_tx_handler handler = {
+		.fn = rs_retry_tx,
+	};
+	struct net_if *ifaces[] = {
+		TEST_NET_IF,
+		net_if_lookup_by_dev(DEVICE_GET(eth_ipv6_net_dummy)),
+	};
+
+	tx_handler = &handler;
+
+	ARRAY_FOR_EACH(ifaces, i) {
+		zassert_not_null(ifaces[i], "Interface %zu not found", i);
+		zassert_not_null(ifaces[i]->config.ip.ipv6, "Interface %zu has no IPv6", i);
+
+		net_if_stop_rs(ifaces[i]);
+		ifaces[i]->config.ip.ipv6->rs_count = 0U;
+	}
+
+	ARRAY_FOR_EACH(ifaces, i) {
+		net_if_start_rs(ifaces[i]);
+	}
+
+	k_sleep(K_MSEC(CONFIG_NET_IPV6_RS_TIMEOUT * MSEC_PER_SEC + 100));
+
+	ARRAY_FOR_EACH(ifaces, i) {
+		zexpect_equal(ifaces[i]->config.ip.ipv6->rs_count, 1U,
+			      "Interface %zu did not solicit again", i);
+		net_if_stop_rs(ifaces[i]);
+	}
 }
 
 /**
@@ -3802,6 +3895,101 @@ ZTEST(net_ipv6, test_ra_no_options)
 	if (!had_router) {
 		net_if_ipv6_router_rm(router);
 		(void)net_ipv6_nbr_rm(iface, &test_router_addr);
+	}
+}
+
+/* Receive icmpv6_ra_no_options from fe80::5:<id> with another lifetime */
+static void recv_ra_from(struct net_in6_addr *router, uint8_t id, uint16_t lifetime)
+{
+	/* 00-00-5E-00-53-xx Documentation RFC 7042 */
+	const uint8_t mac[] = { 0x00, 0x00, 0x5e, 0x00, 0x53, id };
+	struct net_linkaddr lladdr = { .type = NET_LINK_ETHERNET };
+	uint8_t ra[sizeof(icmpv6_ra_no_options)];
+	uint8_t *icmp = &ra[sizeof(struct net_ipv6_hdr)];
+	uint16_t len = sizeof(ra) - sizeof(struct net_ipv6_hdr);
+	uint32_t sum = 0U;
+
+	net_ipv6_addr_create(router, 0xfe80, 0, 0, 0, 0, 0, 5, id);
+
+	/* A known link address, so that no NS is sent for the router. That
+	 * would need a preferred link-local address.
+	 */
+	zassert_ok(net_linkaddr_set(&lladdr, mac, sizeof(mac)));
+	zassert_not_null(net_ipv6_nbr_add(TEST_NET_IF, router, &lladdr, true,
+					  NET_IPV6_NBR_STATE_REACHABLE),
+			 "Cannot add neighbor");
+
+	memcpy(ra, icmpv6_ra_no_options, sizeof(ra));
+	net_ipv6_addr_copy_raw(&ra[offsetof(struct net_ipv6_hdr, src)], router->s6_addr);
+	sys_put_be16(lifetime, &icmp[6]);
+
+	/* Checksum over the pseudo header and the message */
+	sys_put_be16(0U, &icmp[2]);
+	for (size_t i = offsetof(struct net_ipv6_hdr, src); i < sizeof(ra); i += 2U) {
+		sum += sys_get_be16(&ra[i]);
+	}
+
+	sum += len + NET_IPPROTO_ICMPV6;
+	sum = (sum & 0xffffU) + (sum >> 16);
+	sum = (sum & 0xffffU) + (sum >> 16);
+	sys_put_be16((uint16_t)~sum, &icmp[2]);
+
+	test_nd_packet_accept(ra, sizeof(ra));
+}
+
+/* RFC 4861 section 6.3.4: an entry is created in the Default Router List only
+ * when the Router Lifetime is not zero, and a zero lifetime removes the entry.
+ */
+ZTEST(net_ipv6, test_ra_zero_router_lifetime)
+{
+	struct net_if *iface = TEST_NET_IF;
+	struct net_in6_addr router_addr;
+	struct net_if_router *router;
+
+	for (int i = 0; i < 4; i++) {
+		recv_ra_from(&router_addr, 1U, 0U);
+		zexpect_is_null(net_if_ipv6_router_lookup(iface, &router_addr),
+				"Router added by RA %d with zero lifetime", i);
+	}
+
+	recv_ra_from(&router_addr, 1U, 1800U);
+	router = net_if_ipv6_router_lookup(iface, &router_addr);
+	zexpect_not_null(router, "Router not added");
+	if (router != NULL) {
+		zexpect_true(router->is_default, "Not a default router");
+	}
+
+	recv_ra_from(&router_addr, 1U, 0U);
+	zexpect_is_null(net_if_ipv6_router_lookup(iface, &router_addr), "Router not removed");
+
+	(void)net_ipv6_nbr_rm(iface, &router_addr);
+}
+
+/* Routers that are not default routers leave the room in the router list for
+ * the ones that are.
+ */
+ZTEST(net_ipv6, test_ra_zero_router_lifetime_no_room)
+{
+	struct net_if *iface = TEST_NET_IF;
+	struct net_in6_addr router_addr;
+	struct net_if_router *router;
+
+	for (uint8_t id = 1U; id <= CONFIG_NET_MAX_ROUTERS; id++) {
+		recv_ra_from(&router_addr, id, 0U);
+		(void)net_ipv6_nbr_rm(iface, &router_addr);
+	}
+
+	recv_ra_from(&router_addr, CONFIG_NET_MAX_ROUTERS + 1U, 1800U);
+	zexpect_not_null(net_if_ipv6_router_lookup(iface, &router_addr),
+			 "No room for the default router");
+	(void)net_ipv6_nbr_rm(iface, &router_addr);
+
+	for (uint8_t id = 1U; id <= CONFIG_NET_MAX_ROUTERS + 1U; id++) {
+		net_ipv6_addr_create(&router_addr, 0xfe80, 0, 0, 0, 0, 0, 5, id);
+		router = net_if_ipv6_router_lookup(iface, &router_addr);
+		if (router != NULL) {
+			(void)net_if_ipv6_router_rm(router);
+		}
 	}
 }
 

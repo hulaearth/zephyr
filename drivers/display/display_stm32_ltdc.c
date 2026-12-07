@@ -50,6 +50,17 @@ LOG_MODULE_REGISTER(display_stm32_ltdc, CONFIG_DISPLAY_LOG_LEVEL);
 #define STM32_LTDC_HAS_YUV 1
 #endif
 
+static const pixel_format_t stm32_ltdc_supported_pixel_formats[] = {
+	PIXEL_FORMAT_ARGB_8888,
+	PIXEL_FORMAT_RGB_888,
+	PIXEL_FORMAT_RGB_565,
+	PIXEL_FORMAT_L_8,
+#if defined(STM32_LTDC_HAS_YUV)
+	PIXEL_FORMAT_YUYV,
+#endif
+	0,
+};
+
 #define STM32_LTDC_INIT_PIXEL_SIZE	DISPLAY_BITS_PER_PIXEL(DISPLAY_INIT_PIXEL_FORMAT) \
 					/ BITS_PER_BYTE
 
@@ -68,7 +79,7 @@ struct display_stm32_ltdc_data {
 	struct display_timing timing;
 	bool started;
 	bool blanked;
-	enum display_pixel_format current_pixel_format;
+	pixel_format_t current_pixel_format;
 	uint8_t current_pixel_size;
 	uint8_t *frame_buffer;
 	uint32_t frame_buffer_len;
@@ -116,15 +127,16 @@ static void stm32_ltdc_global_isr(const struct device *dev)
 		/* Set next interrupt in case the user has programmed a line event */
 		HAL_LTDC_ProgramLineEvent(&data->hltdc, data->cb.user_line_number);
 
-		k_sem_take(&data->cb_sem, K_NO_WAIT);
+		/* Skip the callback if it is being (un)registered */
+		if (k_sem_take(&data->cb_sem, K_NO_WAIT) == 0) {
+			if ((data->cb.dev != NULL) &&
+			    (data->cb.event_mask & DISPLAY_EVENT_VSYNC)) {
+				event_handled = data->cb.cb_fn(data->cb.dev, DISPLAY_EVENT_VSYNC,
+							       &event_data, data->cb.user_data);
+			}
 
-		if ((data->cb.dev != NULL) &&
-			(data->cb.event_mask & DISPLAY_EVENT_VSYNC)) {
-			event_handled = data->cb.cb_fn(data->cb.dev,
-				DISPLAY_EVENT_VSYNC, &event_data, data->cb.user_data);
+			k_sem_give(&data->cb_sem);
 		}
-
-		k_sem_give(&data->cb_sem);
 
 		if (!event_handled) {
 			if (data->front_buf != data->pend_buf) {
@@ -132,6 +144,8 @@ static void stm32_ltdc_global_isr(const struct device *dev)
 
 				LTDC_LAYER(&data->hltdc, LTDC_LAYER_1)->CFBAR =
 					(uint32_t)data->front_buf;
+				/* The HAL programs this address again when it sets up the layer */
+				data->hltdc.LayerCfg[0].FBStartAdress = (uint32_t)data->front_buf;
 
 				__HAL_LTDC_RELOAD_IMMEDIATE_CONFIG(&data->hltdc);
 
@@ -143,7 +157,11 @@ static void stm32_ltdc_global_isr(const struct device *dev)
 		return;
 	}
 
-	k_sem_take(&data->cb_sem, K_NO_WAIT);
+	/* Skip the callback if it is being (un)registered */
+	if (k_sem_take(&data->cb_sem, K_NO_WAIT) != 0) {
+		__HAL_LTDC_CLEAR_FLAG(&data->hltdc, LTDC_FLAG_LI);
+		return;
+	}
 
 	if ((data->cb.dev != NULL) &&
 		(data->cb.event_mask & DISPLAY_EVENT_LINE_INT)) {
@@ -226,7 +244,7 @@ static int stm32_ltdc_set_yuv(const struct device *dev)
 }
 
 static int stm32_ltdc_set_pixel_format(const struct device *dev,
-				const enum display_pixel_format format)
+				const pixel_format_t format)
 {
 	struct display_stm32_ltdc_data *data = dev->data;
 	HAL_StatusTypeDef hal_ret;
@@ -302,11 +320,7 @@ static void stm32_ltdc_get_capabilities(const struct device *dev,
 				     data->hltdc.LayerCfg[0].WindowX0;
 	capabilities->y_resolution = data->hltdc.LayerCfg[0].WindowY1 -
 				     data->hltdc.LayerCfg[0].WindowY0;
-	capabilities->supported_pixel_formats = PIXEL_FORMAT_ARGB_8888 |
-					PIXEL_FORMAT_RGB_888 |
-					PIXEL_FORMAT_RGB_565 |
-					PIXEL_FORMAT_L_8 |
-					(IS_ENABLED(STM32_LTDC_HAS_YUV) ? PIXEL_FORMAT_YUYV : 0);
+	capabilities->supported_pixel_formats = stm32_ltdc_supported_pixel_formats;
 	capabilities->screen_info = 0;
 
 	capabilities->current_pixel_format = data->current_pixel_format;
@@ -561,13 +575,17 @@ static int stm32_ltdc_display_register_event_cb(const struct device *dev, displa
 		LOG_ERR("Registration failed: output handle pointer is NULL");
 		return -EINVAL;
 	}
-	if (data->cb.dev != NULL) {
-		LOG_ERR("Registration failed: a callback is already registered");
-		return -EBUSY;
-	}
 	if (!in_isr) {
 		LOG_ERR("Registration failed: only ISR context is supported for this driver");
-		return -ENOSYS;
+		return -ENOTSUP;
+	}
+
+	k_sem_take(&data->cb_sem, K_FOREVER);
+
+	if (data->cb.dev != NULL) {
+		LOG_ERR("Registration failed: a callback is already registered");
+		k_sem_give(&data->cb_sem);
+		return -EBUSY;
 	}
 
 	/* VSync can only be detected by LTDC line interrupt,
@@ -601,6 +619,8 @@ static int stm32_ltdc_display_register_event_cb(const struct device *dev, displa
 		HAL_LTDC_ProgramLineEvent(&data->hltdc, data->cb.user_line_number);
 	}
 
+	k_sem_give(&data->cb_sem);
+
 	return 0;
 }
 
@@ -610,15 +630,10 @@ static int stm32_ltdc_display_unregister_event_cb(const struct device *dev, uint
 
 	k_sem_take(&data->cb_sem, K_FOREVER);
 
-	if (data->cb.dev != dev) {
-		LOG_ERR("Unregistration failed: device does not match");
+	if ((data->cb.dev != dev) || (reg_handle != data->cb.out_reg_handle)) {
+		LOG_ERR("Unregistration failed: not the owner, or already unregistered");
 		k_sem_give(&data->cb_sem);
-		return -EINVAL;
-	}
-	if (reg_handle != 1U) {
-		LOG_ERR("Unregistration failed: invalid registration handle");
-		k_sem_give(&data->cb_sem);
-		return -EINVAL;
+		return -EPERM;
 	}
 
 	memset(&data->cb, 0, sizeof(data->cb));

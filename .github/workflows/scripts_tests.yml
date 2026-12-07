@@ -12,11 +12,15 @@ on:
       - 'scripts/build/**'
       - 'scripts/checkpatch.pl'
       - 'scripts/checkpatch/**'
+      - 'scripts/ci/check_compliance.py'
       - 'scripts/cmake/**'
+      - 'scripts/coding_guidelines/**'
       - 'scripts/coredump/**'
       - 'scripts/kconfig/**'
       - 'scripts/schemas/hardening-schema.yaml'
+      - 'scripts/tests/compliance/**'
       - 'scripts/tests/hardenconfig/**'
+      - 'samples/net/zperf/scripts/**'
       - '.github/workflows/scripts_tests.yml'
   pull_request:
     branches:
@@ -26,11 +30,15 @@ on:
       - 'scripts/build/**'
       - 'scripts/checkpatch.pl'
       - 'scripts/checkpatch/**'
+      - 'scripts/ci/check_compliance.py'
       - 'scripts/cmake/**'
+      - 'scripts/coding_guidelines/**'
       - 'scripts/coredump/**'
       - 'scripts/kconfig/**'
       - 'scripts/schemas/hardening-schema.yaml'
+      - 'scripts/tests/compliance/**'
       - 'scripts/tests/hardenconfig/**'
+      - 'samples/net/zperf/scripts/**'
       - '.github/workflows/scripts_tests.yml'
 
 permissions:
@@ -87,4 +95,9 @@ jobs:
           ZEPHYR_BASE: ./
         run: |
           echo "Run script tests"
-          pytest ./scripts/build ./scripts/checkpatch ./scripts/cmake ./scripts/coredump/tests ./scripts/kconfig ./scripts/tests/hardenconfig
+          pytest ./scripts/build ./scripts/checkpatch ./scripts/cmake ./scripts/coredump/tests \
+              ./scripts/kconfig ./scripts/tests/hardenconfig ./samples/net/zperf/scripts \
+              ./scripts/tests/compliance ./scripts/coding_guidelines
+
+      - name: Run relocation doctests
+        run: python -m doctest scripts/build/gen_relocate_app.py

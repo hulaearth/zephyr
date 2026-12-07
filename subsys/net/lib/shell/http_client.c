@@ -9,10 +9,11 @@ LOG_MODULE_DECLARE(net_shell);
 
 #include <stdio.h>
 #include <stdbool.h>
+#include <ctype.h>
 
 #include <zephyr/net/conn_mgr_monitor.h>
 #include <zephyr/net/http/client.h>
-#include <zephyr/net/http/parser_url.h>
+#include <zephyr/net/url.h>
 #include <zephyr/net/socket.h>
 #include <zephyr/net/dns_resolve.h>
 #if defined(CONFIG_TLS_CREDENTIALS)
@@ -24,18 +25,18 @@ LOG_MODULE_DECLARE(net_shell);
 #define DEFAULT_HTTPS_PORT 443
 #define DEFAULT_HTTP_PORT  80
 
-#define HTTP_SCHEMA_LEN   sizeof("https://")
 #define HTTP_PROTOCOL_LEN sizeof("HTTP/1.1")
-#define HTTP_HEADERS_LEN  3
+#define HTTP_PORT_LEN     sizeof("65535")
+#define HTTP_HEADERS_LEN  (2 * CONFIG_NET_SHELL_HTTP_CLIENT_MAX_HEADERS + 1)
 
 #if defined(CONFIG_HTTP_CLIENT)
 static K_SEM_DEFINE(l4_wait, 0, 1);
 static K_SEM_DEFINE(dns_wait, 0, 1);
 
 struct http_client_url_fields {
-	uint8_t schema[HTTP_SCHEMA_LEN];
-	uint8_t hostname[ZSOCK_NI_MAXHOST];
-	uint8_t uri[CONFIG_NET_SHELL_HTTP_CLIENT_URL_LEN];
+	char hostname[ZSOCK_NI_MAXHOST];
+	char uri[CONFIG_NET_SHELL_HTTP_CLIENT_URL_LEN];
+	char port_str[HTTP_PORT_LEN];
 	uint16_t port;
 	bool is_ssl;
 };
@@ -51,6 +52,8 @@ struct http_client_sh_ctx {
 	uint16_t payload_size;
 	uint8_t protocol[HTTP_PROTOCOL_LEN];
 	const char *headers[HTTP_HEADERS_LEN];
+	uint8_t num_headers;
+	bool has_content_type;
 	bool is_ssl_verifyhost;
 	int is_ssl_verifypeer;
 	int sec_tag;
@@ -60,102 +63,53 @@ struct http_client_sh_ctx {
 	const struct shell *sh;
 };
 
-static int http_client_url_fields_get(const uint8_t *url, const struct http_parser_url *purl,
-				      enum http_parser_url_fields url_field, uint8_t *field,
-				      uint16_t field_len)
-{
-	size_t off = purl->field_data[url_field].off;
-	size_t len = purl->field_data[url_field].len;
-
-	if (len == 0) {
-		return -EINVAL;
-	}
-
-	if (url_field == UF_PATH) {
-		/* The request URI is the path with the query and fragment that follow it. */
-		len = strlen(url) - off;
-	}
-
-	if (len >= field_len) {
-		return -ENOBUFS;
-	}
-
-	memcpy(field, url + off, len);
-	field[len] = '\0';
-
-	return 0;
-}
-
-static int http_client_url_parser(struct http_client_sh_ctx *ctx, const uint8_t *url)
+static int http_client_url_parser(struct http_client_sh_ctx *ctx, const char *url)
 {
 	int ret;
 	const struct shell *sh = ctx->sh;
-	struct http_parser_url purl;
-	uint8_t *schema = ctx->url_fields.schema;
-	uint8_t *hostname = ctx->url_fields.hostname;
-	uint16_t *port = &ctx->url_fields.port;
-	uint8_t *uri = ctx->url_fields.uri;
-	bool *is_ssl = &ctx->url_fields.is_ssl;
-	uint8_t port_ascii[6];
+	struct http_client_url_fields *fields = &ctx->url_fields;
+	struct net_url purl;
 
-	http_parser_url_init(&purl);
-
-	ret = http_parser_parse_url(url, strlen(url), 0, &purl);
+	ret = net_url_parse(url, &purl);
 	if (ret < 0) {
 		PR_ERROR("Failed to parse URL (%d)\n", ret);
 		return ret;
 	}
 
-	ret = http_client_url_fields_get(url, &purl, UF_SCHEMA, schema,
-					 sizeof(ctx->url_fields.schema));
+	if (purl.scheme.len == 0U) {
+		PR_ERROR("Failed to parse schema\n");
+		return -EINVAL;
+	}
+
+	fields->is_ssl = net_url_scheme_is(&purl, "https");
+
+	if (purl.host.len == 0U) {
+		PR_ERROR("Failed to parse hostname\n");
+		return -EINVAL;
+	}
+
+	ret = net_url_field_copy(&purl, &purl.host, fields->hostname, sizeof(fields->hostname));
 	if (ret < 0) {
-		PR_ERROR("Failed to parse schema (%d)\n", ret);
+		PR_ERROR("Hostname too long (max %zu bytes)\n", sizeof(fields->hostname) - 1);
 		return ret;
 	}
 
-	if (memcmp(schema, "https", sizeof("https")) == 0) {
-		*is_ssl = true;
-	}
-
-	ret = http_client_url_fields_get(url, &purl, UF_HOST, hostname,
-					 sizeof(ctx->url_fields.hostname));
+	ret = net_url_field_copy(&purl, &purl.port, fields->port_str, sizeof(fields->port_str));
 	if (ret < 0) {
-		PR_ERROR("Failed to parse hostname (%d)\n", ret);
+		PR_ERROR("Port too long (max %zu bytes)\n", sizeof(fields->port_str) - 1);
 		return ret;
 	}
 
-	ret = http_client_url_fields_get(url, &purl, UF_PORT, port_ascii, sizeof(port_ascii));
-	if (ret < 0) {
-		if (*is_ssl) {
-			*port = DEFAULT_HTTPS_PORT;
-		} else {
-			*port = DEFAULT_HTTP_PORT;
-		}
+	if (net_url_has_port(&purl)) {
+		fields->port = purl.port_value;
 	} else {
-		*port = (uint16_t)shell_strtol(port_ascii, 10, &ret);
-		if (ret < 0) {
-			PR_ERROR("Failed to parse port\n");
-			return ret;
-		}
+		fields->port = fields->is_ssl ? DEFAULT_HTTPS_PORT : DEFAULT_HTTP_PORT;
 	}
 
-	ret = http_client_url_fields_get(url, &purl, UF_PATH, uri, sizeof(ctx->url_fields.uri));
-	if (ret == -ENOBUFS) {
-		PR_ERROR("URL path too long (max %zu bytes)\n", sizeof(ctx->url_fields.uri) - 1);
+	ret = net_url_target_copy(&purl, fields->uri, sizeof(fields->uri));
+	if (ret < 0) {
+		PR_ERROR("URL path too long (max %zu bytes)\n", sizeof(fields->uri) - 1);
 		return ret;
-	} else if (ret < 0) {
-		/* An empty path is sent as "/", followed by the query if there is one. */
-		memcpy(uri, "/?", sizeof("/?"));
-
-		ret = http_client_url_fields_get(url, &purl, UF_QUERY, uri + 2,
-						 sizeof(ctx->url_fields.uri) - 2);
-		if (ret == -ENOBUFS) {
-			PR_ERROR("URL query too long (max %zu bytes)\n",
-				 sizeof(ctx->url_fields.uri) - 3);
-			return ret;
-		} else if (ret < 0) {
-			uri[1] = '\0';
-		}
 	}
 
 	return 0;
@@ -414,21 +368,22 @@ static int http_client_handler(struct http_response *rsp, enum http_final_call f
 static int http_client_help(const struct shell *sh, size_t argc, char *argv[])
 {
 	if ((strcmp(argv[argc - 1], "-h") == 0) || (strcmp(argv[argc - 1], "--help") == 0)) {
-		PR("%s", "Usage: [options...]\n"
-			 "       -d, --data     <data>     HTTP POST data\n"
-			 "       -H, --header   <header>   Custom HTTP header\n"
-			 "       -p, --proto    <protocol> HTTP protocol version\n"
-			 "       -E, --cert     <tag>      TLS credential tag\n"
-			 "       -t, --timeout  <seconds>  Set connection timeout in seconds\n"
-			 "       -k, --insecure            Disable SSL certificate verification\n"
-			 "       -v, --verbose             Make the operation more talkative\n");
+		PR("Usage: [options...]\n"
+		   "       -d, --data     <data>     POST/PUT body, form-urlencoded unless -H sets a type\n"
+		   "       -H, --header   <header>   Custom HTTP header, up to %d of them\n"
+		   "       -p, --proto    <protocol> HTTP protocol version\n"
+		   "       -E, --cert     <tag>      TLS credential tag\n"
+		   "       -t, --timeout  <seconds>  Set connection timeout in seconds\n"
+		   "       -k, --insecure            Disable SSL certificate verification\n"
+		   "       -v, --verbose             Make the operation more talkative\n",
+		   CONFIG_NET_SHELL_HTTP_CLIENT_MAX_HEADERS);
 		return -ENOEXEC;
 	}
 
 	return 0;
 }
 
-static int http_client_init(struct http_client_sh_ctx *ctx, const uint8_t *url)
+static int http_client_init(struct http_client_sh_ctx *ctx, const char *url)
 {
 	int ret;
 	const struct shell *sh = ctx->sh;
@@ -460,6 +415,19 @@ static int http_client_init(struct http_client_sh_ctx *ctx, const uint8_t *url)
 	return 0;
 }
 
+static bool http_client_header_is_content_type(const char *header)
+{
+	static const char name[] = "content-type:";
+
+	for (size_t i = 0; i < sizeof(name) - 1; i++) {
+		if (tolower((unsigned char)header[i]) != name[i]) {
+			return false;
+		}
+	}
+
+	return true;
+}
+
 static int http_client_args_to_params(struct http_client_sh_ctx *ctx, size_t argc, char *argv[])
 {
 	const struct shell *sh = ctx->sh;
@@ -485,9 +453,18 @@ static int http_client_args_to_params(struct http_client_sh_ctx *ctx, size_t arg
 			ctx->payload_size = strlen(state->optarg);
 			break;
 		case 'H':
-			ctx->headers[0] = state->optarg;
-			ctx->headers[1] = HTTP_CRLF;
-			ctx->headers[2] = NULL;
+			if (ctx->num_headers >= CONFIG_NET_SHELL_HTTP_CLIENT_MAX_HEADERS) {
+				PR_ERROR("At most %d custom headers\n",
+					 CONFIG_NET_SHELL_HTTP_CLIENT_MAX_HEADERS);
+				return -EINVAL;
+			}
+			if (http_client_header_is_content_type(state->optarg)) {
+				ctx->has_content_type = true;
+			}
+			ctx->headers[2 * ctx->num_headers] = state->optarg;
+			ctx->headers[2 * ctx->num_headers + 1] = HTTP_CRLF;
+			ctx->num_headers++;
+			ctx->headers[2 * ctx->num_headers] = NULL;
 			break;
 		case 'p':
 			ret = snprintf(ctx->protocol, sizeof(ctx->protocol), "%s", state->optarg);
@@ -541,6 +518,7 @@ static int http_client_perform(struct http_client_sh_ctx *ctx, enum http_method 
 	req.method = method;
 	req.url = ctx->url_fields.uri;
 	req.host = ctx->url_fields.hostname;
+	req.port = (ctx->url_fields.port_str[0] != '\0') ? ctx->url_fields.port_str : NULL;
 	req.header_fields = ctx->headers;
 	req.protocol = ctx->protocol;
 	req.response = ctx->cb;
@@ -550,6 +528,9 @@ static int http_client_perform(struct http_client_sh_ctx *ctx, enum http_method 
 	if (method == HTTP_POST || method == HTTP_PUT) {
 		req.payload = ctx->payload;
 		req.payload_len = ctx->payload_size;
+		if (ctx->payload != NULL && !ctx->has_content_type) {
+			req.content_type_value = "application/x-www-form-urlencoded";
+		}
 	}
 
 	ret = http_client_req(ctx->sockfd, &req, ctx->timeout, ctx);
@@ -704,20 +685,20 @@ SHELL_SUBCMD_ADD((net, http), get, NULL,
 		 SHELL_HELP("Perform HTTP GET request",
 			    "[options...] <url>\n"
 			    "try '-h' for more information"),
-		 cmd_http_get, 2, 10);
+		 cmd_http_get, 2, 8 + 2 * CONFIG_NET_SHELL_HTTP_CLIENT_MAX_HEADERS);
 SHELL_SUBCMD_ADD((net, http), post, NULL,
 		 SHELL_HELP("Perform HTTP POST request",
 			    "[options...] <url>\n"
 			    "try '-h' for more information"),
-		 cmd_http_post, 2, 12);
+		 cmd_http_post, 2, 10 + 2 * CONFIG_NET_SHELL_HTTP_CLIENT_MAX_HEADERS);
 SHELL_SUBCMD_ADD((net, http), put, NULL,
 		 SHELL_HELP("Perform HTTP PUT request",
 			    "[options...] <url>\n"
 			    "try '-h' for more information"),
-		 cmd_http_put, 2, 12);
+		 cmd_http_put, 2, 10 + 2 * CONFIG_NET_SHELL_HTTP_CLIENT_MAX_HEADERS);
 SHELL_SUBCMD_ADD((net, http), delete, NULL,
 		 SHELL_HELP("Perform HTTP DELETE request",
 			    "[options...] <url>\n"
 			    "try '-h' for more information"),
-		 cmd_http_delete, 2, 10);
+		 cmd_http_delete, 2, 8 + 2 * CONFIG_NET_SHELL_HTTP_CLIENT_MAX_HEADERS);
 /* clang-format on */

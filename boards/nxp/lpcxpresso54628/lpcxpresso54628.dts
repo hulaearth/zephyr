@@ -6,7 +6,7 @@
 
 /dts-v1/;
 
-#include <nxp/lpc/nxp_lpc546xx.dtsi>
+#include <nxp/lpc/lpc54xxx/nxp_lpc546xx.dtsi>
 #include <zephyr/dt-bindings/i2c/i2c.h>
 #include <zephyr/dt-bindings/input/input-event-codes.h>
 #include "lpcxpresso54628-pinctrl.dtsi"
@@ -31,6 +31,7 @@
 		accel0 = &mma8652fc;
 		watchdog0 = &wwdt0;
 		rtc = &rtc;
+		dmic0 = &dmic0;
 	};
 
 	/*
@@ -71,6 +72,12 @@
 
 &cpu0 {
 	clock-frequency = <DT_FREQ_M(220)>;
+};
+
+&itm {
+	pinctrl-0 = <&pinmux_swo>;
+	pinctrl-names = "default";
+	swo-ref-frequency = <DT_FREQ_M(220)>;
 };
 
 /*
@@ -196,5 +203,26 @@ zephyr_udc0: &usbhs {
 };
 
 &enet_ptp_clock {
+	status = "okay";
+};
+
+&dma0 {
+	status = "okay";
+};
+
+/*
+ * On-board Knowles SPH0641LM4H MEMS microphone on DMIC hardware channel 1,
+ * which the DMIC API addresses as the right channel of controller 0. Channel 0
+ * reaches the expansion connectors only through solder jumpers JS33 and JS36,
+ * which take the pins away from LCD data lines 14 and 15, so it stays disabled.
+ */
+&dmic0 {
+	pinctrl-0 = <&pinmux_dmic>;
+	pinctrl-names = "default";
+	use2fs;
+	status = "okay";
+};
+
+&pdmc1 {
 	status = "okay";
 };

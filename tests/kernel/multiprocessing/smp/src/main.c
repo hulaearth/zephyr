@@ -164,12 +164,18 @@ ZTEST(smp, test_smp_coop_threads)
 	}
 
 	for (i = 0; i < 10; i++) {
-		/* Wait slightly longer than the other thread so our
-		 * count will always be lower
+		/* This thread is cooperative and never yields, so t2 can
+		 * only make progress on another CPU. Don't bound it to
+		 * DELAY_US: QEMU without icount follows the host clock,
+		 * and the host may stall the other vCPU for a while.
 		 */
-		k_busy_wait(DELAY_US + (DELAY_US / 8));
+		int count = t2_count;
+		int64_t end = k_uptime_get() + TIMEOUT;
 
-		if (t2_count <= i) {
+		while (t2_count == count && k_uptime_get() < end) {
+		}
+
+		if (t2_count == count) {
 			ok = 0;
 			break;
 		}
@@ -250,6 +256,21 @@ static void thread_entry_fn(void *p1, void *p2, void *p3)
 
 	while (count++ < 5) {
 		k_busy_wait(DELAY_US);
+	}
+}
+
+static volatile bool spin_stop;
+
+static void spin_entry_fn(void *p1, void *p2, void *p3)
+{
+	ARG_UNUSED(p2);
+	ARG_UNUSED(p3);
+	int thread_num = POINTER_TO_INT(p1);
+
+	tinfo[thread_num].executed = 1;
+	tinfo[thread_num].cpu_id = curr_cpu();
+
+	while (!spin_stop) {
 	}
 }
 
@@ -434,33 +455,45 @@ ZTEST(smp, test_smp_coop_switch_in_abort)
 ZTEST(smp, test_smp_coop_resched_threads)
 {
 	unsigned int num_threads = arch_num_cpus();
+	unsigned int last = num_threads - 1;
 
-	/* Spawn threads equal to number of cores,
-	 * since we don't give up current CPU, last thread
-	 * will not get scheduled
+	/* Occupy the other cores with threads that spin until told
+	 * to stop, so none of them frees its CPU.
 	 */
-	spawn_threads(K_PRIO_COOP(12), num_threads, !EQUAL_PRIORITY,
-		      &thread_entry_fn, THREAD_DELAY);
+	spin_stop = false;
+	spawn_threads(K_PRIO_COOP(12), last, !EQUAL_PRIORITY,
+		      &spin_entry_fn, !THREAD_DELAY);
 
-	/* Wait for some time to let other core's thread run */
-	k_busy_wait(DELAY_US * 5);
+	int64_t end = k_uptime_get() + TIMEOUT;
 
-
-	/* Reassure that cooperative thread's are not preempted
-	 * by checking last thread's execution
-	 * status. We know that all threads got rescheduled on
-	 * other cores except the last one
-	 */
-	for (int i = 0; i < num_threads - 1; i++) {
+	for (int i = 0; i < last; i++) {
+		while (tinfo[i].executed == 0 && k_uptime_get() < end) {
+		}
 		zassert_true(tinfo[i].executed == 1,
 			     "cooperative thread %d didn't run", i);
 	}
-	zassert_true(tinfo[num_threads - 1].executed == 0,
-		     "cooperative thread is preempted");
 
-	/* Abort threads created */
+	/* Every core now runs a cooperative thread. A thread of higher
+	 * priority than all of them must not preempt any.
+	 */
+	tinfo[last].priority = tinfo[last - 1].priority - 1;
+	tinfo[last].tid = k_thread_create(&tthread[last], tstack[last],
+					  STACK_SIZE, spin_entry_fn,
+					  INT_TO_POINTER(last), NULL, NULL,
+					  tinfo[last].priority, 0, K_NO_WAIT);
+
+	k_busy_wait(DELAY_US * 5);
+
+	bool preempted = tinfo[last].executed != 0;
+
+	/* Stop the spinning threads before asserting. On failure, they
+	 * would otherwise keep every CPU and the after hook would never run.
+	 */
+	spin_stop = true;
 	abort_threads(num_threads);
 	cleanup_resources();
+
+	zassert_false(preempted, "cooperative thread is preempted");
 }
 
 /**
@@ -1322,6 +1355,133 @@ ZTEST(smp, test_smp_inc_concurrency)
 			"total count %d is wrong(M)", global_cnt);
 }
 
+static atomic_t cleanup_in_expiry;
+static atomic_t cleanup_started;
+static atomic_t cleanup_quit;
+static K_SEM_DEFINE(cleanup_sem, 0, 1);
+
+/* Expiry function that stays busy for 1 ms and flags while it runs. */
+static void cleanup_busy_expiry(struct k_timer *timer)
+{
+	ARG_UNUSED(timer);
+
+	atomic_set(&cleanup_in_expiry, 1);
+	k_busy_wait(USEC_PER_MSEC);
+	atomic_set(&cleanup_in_expiry, 0);
+}
+
+/* Start the timer from this thread when asked, so that it usually expires on this thread's CPU. */
+static void cleanup_timer_start(void *p1, void *p2, void *p3)
+{
+	struct k_timer *timer = p1;
+
+	ARG_UNUSED(p2);
+	ARG_UNUSED(p3);
+
+	for (;;) {
+		k_sem_take(&cleanup_sem, K_FOREVER);
+		if (atomic_get(&cleanup_quit) != 0) {
+			break;
+		}
+
+		k_timer_init(timer, cleanup_busy_expiry, NULL);
+		k_timer_start(timer, K_MSEC(1), K_MSEC(1));
+		atomic_set(&cleanup_started, 1);
+	}
+}
+
+/**
+ * @brief Verify that k_timer_cleanup() waits for a running expiry function.
+ *
+ * @ingroup kernel_smp_tests
+ *
+ * @details
+ * A periodic timer's expiry function may be running on another CPU when the
+ * timer is cleaned up. k_timer_cleanup() must not return until that expiry
+ * function has completed, otherwise the timer object could be reused or freed
+ * while it is still in use.
+ *
+ * Test steps:
+ * - Create a helper thread once. It runs on another CPU while the test thread
+ *   polls.
+ * - Signal the helper thread to start a 1 ms periodic timer whose expiry
+ *   function busy-waits for 1 ms, so that the timer usually expires on that CPU.
+ * - Without blocking, wait up to 100 ms for the expiry function to be seen
+ *   running. If it is not seen, sleep for 1 ms, so that the test thread may
+ *   resume on another CPU, and wait once more.
+ * - Call k_timer_cleanup() and check that the expiry function is no longer
+ *   running.
+ * - Repeat 10 times, then stop the helper thread. Skip the test if the expiry
+ *   function was never seen running.
+ *
+ * Expected result:
+ * - k_timer_cleanup() returns 0 and the expiry function has always completed
+ *   when it returns.
+ *
+ * @see k_timer_cleanup()
+ */
+ZTEST(smp, test_smp_timer_cleanup_periodic_in_flight)
+{
+	static struct k_timer cleanup_timer;
+	bool still_running = false;
+	int64_t end;
+	int ret = 0;
+	int seen = 0;
+
+	atomic_clear(&cleanup_quit);
+	k_thread_create(&t2, t2_stack, T2_STACK_SIZE, cleanup_timer_start, &cleanup_timer, NULL,
+			NULL, K_PRIO_PREEMPT(1), 0, K_NO_WAIT);
+
+	for (int i = 0; i < 10; i++) {
+		atomic_clear(&cleanup_started);
+		k_sem_give(&cleanup_sem);
+
+		for (int attempt = 0; attempt < 2; attempt++) {
+			if (attempt > 0) {
+				/* Not seen; sleep so that the thread may run on another CPU. */
+				k_msleep(1);
+			}
+
+			end = k_uptime_get() + 100;
+			while ((atomic_get(&cleanup_started) == 0) && (k_uptime_get() < end)) {
+			}
+			while ((atomic_get(&cleanup_in_expiry) == 0) && (k_uptime_get() < end)) {
+			}
+			if (atomic_get(&cleanup_in_expiry) != 0) {
+				break;
+			}
+		}
+
+		if (atomic_get(&cleanup_in_expiry) != 0) {
+			seen++;
+		}
+
+		/* The helper thread has not run yet; let it start the timer. */
+		while (atomic_get(&cleanup_started) == 0) {
+			k_msleep(1);
+		}
+
+		ret = k_timer_cleanup(&cleanup_timer);
+		still_running = atomic_get(&cleanup_in_expiry) != 0;
+		if ((ret != 0) || still_running) {
+			break;
+		}
+	}
+
+	atomic_set(&cleanup_quit, 1);
+	k_sem_give(&cleanup_sem);
+	k_thread_join(&t2, K_FOREVER);
+
+	zassert_equal(ret, 0);
+	zassert_false(still_running, "expiry function still running after k_timer_cleanup()");
+
+	TC_PRINT("handler seen: %d/10\n", seen);
+
+	if (seen == 0) {
+		ztest_test_skip();
+	}
+}
+
 /* Keep track of how many signals raised. */
 static unsigned int t_signal_raised;
 
@@ -1487,5 +1647,41 @@ static void *smp_tests_setup(void)
 	return NULL;
 }
 
-ZTEST_SUITE(smp, NULL, smp_tests_setup, NULL, NULL, NULL);
-ZTEST_SUITE(smp_stress, NULL, smp_tests_setup, NULL, NULL, NULL);
+struct leftovers {
+	k_tid_t tid[MAX_NUM_THREADS + 1];
+	size_t count;
+};
+
+static void find_leftover(const struct k_thread *thread, void *data)
+{
+	struct leftovers *left = data;
+
+	if ((thread == &t2 ||
+	     (thread >= &tthread[0] && thread < &tthread[MAX_NUM_THREADS])) &&
+	    left->count < ARRAY_SIZE(left->tid)) {
+		left->tid[left->count++] = (k_tid_t)thread;
+	}
+}
+
+/* A failed assertion ends the test before it aborts its threads and
+ * resets tinfo[]. Do both here: the next test reuses their stacks,
+ * thread objects and tinfo[] entries.
+ */
+static void smp_tests_after(void *data)
+{
+	struct leftovers left = { .count = 0 };
+
+	ARG_UNUSED(data);
+
+	spin_stop = true;
+	k_thread_foreach(find_leftover, &left);
+	for (size_t i = 0; i < left.count; i++) {
+		k_thread_abort(left.tid[i]);
+		k_thread_join(left.tid[i], K_FOREVER);
+	}
+
+	cleanup_resources();
+}
+
+ZTEST_SUITE(smp, NULL, smp_tests_setup, NULL, smp_tests_after, NULL);
+ZTEST_SUITE(smp_stress, NULL, smp_tests_setup, NULL, smp_tests_after, NULL);

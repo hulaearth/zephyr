@@ -372,6 +372,8 @@ static void i2c_enhanced_port_set_frequency(const struct device *dev,
 static int i2c_enhance_configure(const struct device *dev,
 				 uint32_t dev_config_raw)
 {
+	DEVICE_DT_INST_ASSUME_ANY(dev);
+
 	const struct i2c_enhance_config *config = dev->config;
 	struct i2c_enhance_data *const data = dev->data;
 
@@ -392,6 +394,8 @@ static int i2c_enhance_configure(const struct device *dev,
 
 static int i2c_enhance_get_config(const struct device *dev, uint32_t *dev_config)
 {
+	DEVICE_DT_INST_ASSUME_ANY(dev);
+
 	struct i2c_enhance_data *const data = dev->data;
 	uint32_t speed;
 
@@ -838,7 +842,7 @@ static int enhanced_i2c_cq_isr(const struct device *dev)
 		}
 	} else {
 		/* Device 1 error have occurred. eg. nack, timeout... */
-		if (IT8XXX2_I2C_NST(base) & IT8XXX2_I2C_NST_ID_NACK) {
+		if ((IT8XXX2_I2C_NST(base) & IT8XXX2_I2C_NST_NACK_MASK) != 0U) {
 			data->err = E_HOSTA_ACK;
 		} else {
 			data->err = IT8XXX2_I2C_STR(base) &
@@ -1005,6 +1009,8 @@ static int i2c_enhance_transfer(const struct device *dev,
 				struct i2c_msg *msgs,
 				uint8_t num_msgs, uint16_t addr)
 {
+	DEVICE_DT_INST_ASSUME_ANY(dev);
+
 	struct i2c_enhance_data *data = dev->data;
 	int ret;
 
@@ -1054,6 +1060,8 @@ static int i2c_enhance_transfer(const struct device *dev,
 	ret = i2c_parsing_return_value(dev);
 
 done:
+	/* Discard completion tokens before allowing the next transfer. */
+	k_sem_reset(&data->device_sync_sem);
 	/* Permit to enter power policy */
 	pm_policy_state_lock_put(PM_STATE_STANDBY, PM_ALL_SUBSTATES);
 	/* Unlock mutex of i2c controller */
@@ -1285,6 +1293,8 @@ void wui_sda_isr(const struct device *gpio, struct gpio_callback *cb, uint32_t p
 
 static int i2c_enhance_init(const struct device *dev)
 {
+	DEVICE_DT_INST_ASSUME_ANY(dev);
+
 	struct i2c_enhance_data *data = dev->data;
 	const struct i2c_enhance_config *config = dev->config;
 	uint8_t *base = config->base;
@@ -1434,6 +1444,8 @@ static const struct i2c_bitbang_io i2c_enhance_bitbang_io = {
 
 static int i2c_enhance_recover_bus(const struct device *dev)
 {
+	DEVICE_DT_INST_ASSUME_ANY(dev);
+
 	const struct i2c_enhance_config *config = dev->config;
 	struct i2c_enhance_data *data = dev->data;
 	int status, ret;
@@ -1471,6 +1483,8 @@ static int i2c_enhance_recover_bus(const struct device *dev)
 static int i2c_enhance_target_register(const struct device *dev,
 				       struct i2c_target_config *target_cfg)
 {
+	DEVICE_DT_INST_ASSUME_ANY(dev);
+
 	const struct i2c_enhance_config *config = dev->config;
 	struct i2c_enhance_data *data = dev->data;
 	uint8_t *base = config->base;
@@ -1573,6 +1587,8 @@ static int i2c_enhance_target_register(const struct device *dev,
 static int i2c_enhance_target_unregister(const struct device *dev,
 					 struct i2c_target_config *cfg)
 {
+	DEVICE_DT_INST_ASSUME_ANY(dev);
+
 	const struct i2c_enhance_config *config = dev->config;
 	struct i2c_enhance_data *data = dev->data;
 

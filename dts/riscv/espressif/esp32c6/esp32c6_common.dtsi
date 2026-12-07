@@ -441,6 +441,14 @@
 			ngpios = <30>;   /* 0..29 */
 		};
 
+		sdm0: sdm@60091f00 {
+			compatible = "espressif,esp32-sdm";
+			reg = <0x60091f00 0x28>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+			status = "disabled";
+		};
+
 		rtc_timer: rtc_timer@600b0c00 {
 			compatible = "espressif,esp32-rtc-timer";
 			reg = <0x600b0c00 DT_SIZE_K(1)>;
@@ -460,6 +468,15 @@
 			rts-pin = <2>;
 			cts-pin = <3>;
 			current-speed = <115200>;
+			status = "disabled";
+		};
+
+		rtc_wdt: watchdog@600b1c00 {
+			compatible = "espressif,esp32-rtc-wdt";
+			reg = <0x600b1c00 DT_SIZE_K(1)>;
+			clocks = <&clock ESP32_MODULE_MAX>;
+			interrupts = <LP_WDT_INTR_SOURCE IRQ_DEFAULT_PRIORITY 0>;
+			interrupt-parent = <&intc>;
 			status = "disabled";
 		};
 

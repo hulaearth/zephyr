@@ -77,9 +77,32 @@
 		};
 	};
 
-	psci {
-		compatible = "arm,psci-0.2", "arm,psci";
-		method = "smc";
+	firmware {
+		psci {
+			compatible = "arm,psci-1.1";
+			method = "smc";
+		};
+
+		scmi: scmi {
+			compatible = "arm,scmi-smc";
+			shmem = <&scmi_shmem>;
+
+			#address-cells = <1>;
+			#size-cells = <0>;
+			arm,smc-id = <0x82000010>;
+
+			scmi_clk: protocol@14 {
+				compatible = "arm,scmi-clock";
+				reg = <0x14>;
+				#clock-cells = <1>;
+			};
+
+			scmi_reset: protocol@16 {
+				compatible = "arm,scmi-reset";
+				reg = <0x16>;
+				#reset-cells = <1>;
+			};
+		};
 	};
 
 	timer {
@@ -89,6 +112,26 @@
 			     <GIC_PPI 11 IRQ_TYPE_LEVEL IRQ_DEFAULT_PRIORITY>,
 			     <GIC_PPI 10 IRQ_TYPE_LEVEL IRQ_DEFAULT_PRIORITY>;
 		interrupt-parent = <&gic>;
+	};
+
+	hwinfo: hwinfo {
+		compatible = "zephyr,hwinfo-nvmem";
+		nvmem-cells = <&otp_id>;
+		nvmem-cell-names = "device-id";
+		status = "disabled";
+	};
+
+	sram@10f000 {
+		compatible = "mmio-sram";
+		reg = <0x0010f000 0x100>;
+		ranges = <0x0 0x0010f000 0x100>;
+		#address-cells = <1>;
+		#size-cells = <1>;
+
+		scmi_shmem: sram@0 {
+			compatible = "arm,scmi-shmem";
+			reg = <0x0 0x100>;
+		};
 	};
 
 	sys_grf: syscon@fd58c000 {
@@ -119,6 +162,18 @@
 			#reset-cells = <1>;
 			status = "okay";
 		};
+	};
+
+	gpio0: gpio@fd8a0000 {
+		compatible = "rockchip,gpio-bank";
+		reg = <0xfd8a0000 0x100>;
+		interrupts = <GIC_SPI 277 IRQ_TYPE_LEVEL IRQ_DEFAULT_PRIORITY>;
+		clocks = <&cru_clk PCLK_GPIO0>, <&cru_clk DBCLK_GPIO0>;
+		clock-names = "bus", "dbclk";
+		gpio-controller;
+		#gpio-cells = <2>;
+		ngpios = <32>;
+		status = "disabled";
 	};
 
 	gmac0: ethernet@fe1b0000 {
@@ -212,4 +267,90 @@
 		reg-shift = <2>;
 		status = "disabled";
 	};
+
+	uart4: serial@feb70000 {
+		compatible = "rockchip,rk3588-uart", "snps,dw-apb-uart", "ns16550";
+		reg = <0xfeb70000 0x100>;
+		interrupts = <GIC_SPI 335 IRQ_TYPE_LEVEL IRQ_DEFAULT_PRIORITY>;
+		reg-shift = <2>;
+		/* Supply clock-frequency or clocks and current-speed before enabling. */
+		status = "disabled";
+	};
+
+	uart7: serial@feba0000 {
+		compatible = "rockchip,rk3588-uart", "snps,dw-apb-uart", "ns16550";
+		reg = <0xfeba0000 0x100>;
+		interrupts = <GIC_SPI 338 IRQ_TYPE_LEVEL IRQ_DEFAULT_PRIORITY>;
+		reg-shift = <2>;
+		/* Supply clock-frequency or clocks and current-speed before enabling. */
+		status = "disabled";
+	};
+
+	gpio1: gpio@fec20000 {
+		compatible = "rockchip,gpio-bank";
+		reg = <0xfec20000 0x100>;
+		interrupts = <GIC_SPI 278 IRQ_TYPE_LEVEL IRQ_DEFAULT_PRIORITY>;
+		clocks = <&cru_clk PCLK_GPIO1>, <&cru_clk DBCLK_GPIO1>;
+		clock-names = "bus", "dbclk";
+		gpio-controller;
+		#gpio-cells = <2>;
+		ngpios = <32>;
+		status = "disabled";
+	};
+
+	gpio2: gpio@fec30000 {
+		compatible = "rockchip,gpio-bank";
+		reg = <0xfec30000 0x100>;
+		interrupts = <GIC_SPI 279 IRQ_TYPE_LEVEL IRQ_DEFAULT_PRIORITY>;
+		clocks = <&cru_clk PCLK_GPIO2>, <&cru_clk DBCLK_GPIO2>;
+		clock-names = "bus", "dbclk";
+		gpio-controller;
+		#gpio-cells = <2>;
+		ngpios = <32>;
+		status = "disabled";
+	};
+
+	gpio3: gpio@fec40000 {
+		compatible = "rockchip,gpio-bank";
+		reg = <0xfec40000 0x100>;
+		interrupts = <GIC_SPI 280 IRQ_TYPE_LEVEL IRQ_DEFAULT_PRIORITY>;
+		clocks = <&cru_clk PCLK_GPIO3>, <&cru_clk DBCLK_GPIO3>;
+		clock-names = "bus", "dbclk";
+		gpio-controller;
+		#gpio-cells = <2>;
+		ngpios = <32>;
+		status = "disabled";
+	};
+
+	gpio4: gpio@fec50000 {
+		compatible = "rockchip,gpio-bank";
+		reg = <0xfec50000 0x100>;
+		interrupts = <GIC_SPI 281 IRQ_TYPE_LEVEL IRQ_DEFAULT_PRIORITY>;
+		clocks = <&cru_clk PCLK_GPIO4>, <&cru_clk DBCLK_GPIO4>;
+		clock-names = "bus", "dbclk";
+		gpio-controller;
+		#gpio-cells = <2>;
+		ngpios = <32>;
+		status = "disabled";
+	};
+
+	rk3588_otp: otp@fecc0000 {
+		compatible = "rockchip,rk3588-otp";
+		reg = <0xfecc0000 0x400>;
+		status = "disabled";
+
+		nvmem-layout {
+			compatible = "fixed-layout";
+			#address-cells = <1>;
+			#size-cells = <1>;
+
+			otp_id: id@7 {
+				reg = <0x07 0x10>;
+				#nvmem-cell-cells = <0>;
+				read-only;
+			};
+		};
+	};
 };
+
+#include "rk3588-pinctrl.dtsi"

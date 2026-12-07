@@ -12,8 +12,10 @@
 #include <zephyr/arch/hexagon/exception.h>
 #include <hexagon_vm.h>
 #include <hexagon_intc.h>
+#include <hexagon_fatal.h>
 #include <irq.h>
 #include <event_context.h>
+#include <hexagon_hvx.h>
 #ifdef CONFIG_USERSPACE
 extern void z_hexagon_syscall_handler(struct arch_esf *esf);
 extern void z_hexagon_user_mode_sync(void);
@@ -25,7 +27,8 @@ LOG_MODULE_DECLARE(os, CONFIG_KERNEL_LOG_LEVEL);
 uint32_t z_hexagon_isr_nesting;
 
 /* Forward declarations for handlers defined below */
-static void z_hexagon_exception_handler(struct event_context *ctx);
+static void z_hexagon_exception_handler(unsigned int event_num,
+					struct event_context *ctx);
 static void z_hexagon_trap0_handler(struct event_context *ctx);
 static void z_hexagon_interrupt_handler(struct event_context *ctx);
 
@@ -58,11 +61,15 @@ void z_hexagon_event_handler(unsigned int event_num, struct event_context *ctx)
 
 	switch (event_num) {
 	case HEXAGON_EVENT_MACHINE_CHECK:
-		z_hexagon_fatal_error(K_ERR_CPU_EXCEPTION);
+		z_hexagon_fatal_error_ctx(K_ERR_CPU_EXCEPTION, event_num, ctx);
 		break;
 
 	case HEXAGON_EVENT_GENERAL_EXCEPTION:
-		z_hexagon_exception_handler(ctx);
+		z_hexagon_exception_handler(event_num, ctx);
+		break;
+
+	case HEXAGON_EVENT_DEBUG:
+		z_hexagon_fatal_error_ctx(K_ERR_CPU_EXCEPTION, event_num, ctx);
 		break;
 
 	case HEXAGON_EVENT_TRAP0:
@@ -74,7 +81,7 @@ void z_hexagon_event_handler(unsigned int event_num, struct event_context *ctx)
 		break;
 
 	default:
-		z_hexagon_fatal_error(K_ERR_SPURIOUS_IRQ);
+		z_hexagon_fatal_error_ctx(K_ERR_SPURIOUS_IRQ, event_num, ctx);
 		break;
 	}
 
@@ -111,20 +118,32 @@ void z_hexagon_event_exit_user_sync(void)
 
 /* Handle general exceptions */
 #define GSR_CAUSE_MASK 0xFF
+#define HEXAGON_CAUSE_NO_COPROC   0x16U
 #define HEXAGON_CAUSE_STACK_LIMIT 0x27U
 
-static void z_hexagon_exception_handler(struct event_context *ctx)
+static void z_hexagon_exception_handler(unsigned int event_num,
+					struct event_context *ctx)
 {
 	uint32_t cause = ctx->gsr & GSR_CAUSE_MASK;
-	uint32_t pc = ctx->gelr;
 
-	LOG_ERR("exception: cause=0x%x pc=0x%x", cause, pc);
-
-	if (cause == HEXAGON_CAUSE_STACK_LIMIT) {
-		z_hexagon_fatal_error(K_ERR_STACK_CHK_FAIL);
+	/*
+	 * GELR points at the faulting packet, it runs again on return. If
+	 * HVX can't be used here, fall through to the fatal error below.
+	 */
+	if (IS_ENABLED(CONFIG_HEXAGON_HVX) && (cause == HEXAGON_CAUSE_NO_COPROC)) {
+		if (z_hexagon_hvx_trap()) {
+			return;
+		}
 	}
 
-	z_hexagon_fatal_error(K_ERR_CPU_EXCEPTION);
+	LOG_ERR("exception: cause=0x%x pc=0x%x", cause, ctx->gelr);
+
+	if (cause == HEXAGON_CAUSE_STACK_LIMIT) {
+		z_hexagon_fatal_error_ctx(K_ERR_STACK_CHK_FAIL, event_num, ctx);
+	}
+
+
+	z_hexagon_fatal_error_ctx(K_ERR_CPU_EXCEPTION, event_num, ctx);
 }
 
 /* Handle trap0 (syscall) events.
@@ -137,6 +156,15 @@ static void z_hexagon_exception_handler(struct event_context *ctx)
  */
 static void z_hexagon_trap0_handler(struct event_context *ctx)
 {
+	/*
+	 * HVM passes us any trap0 the VM's trap mask doesn't cover, with the
+	 * number in GSR.CAUSE. Make hwconfig fail instead of faulting.
+	 */
+	if ((ctx->gsr & GSR_CAUSE_MASK) == (uint32_t)HEXAGON_VM_hwconfig) {
+		ctx->r0_r1[0] = (uint32_t)-1;
+		return;
+	}
+
 #ifdef CONFIG_USERSPACE
 	{
 		/* Minimal arch_esf: only args and syscall number matter. */
@@ -184,6 +212,10 @@ static void z_hexagon_interrupt_handler(struct event_context *ctx)
 	/* Track ISR nesting so arch_is_in_isr() works correctly */
 	z_hexagon_isr_nesting++;
 
+	if (IS_ENABLED(CONFIG_HEXAGON_HVX)) {
+		z_hexagon_hvx_isr_enter();
+	}
+
 	/* Call ISR from SW ISR table */
 #if defined(CONFIG_GEN_SW_ISR_TABLE)
 	const struct _isr_table_entry *entry = &_sw_isr_table[irq_num];
@@ -195,6 +227,10 @@ static void z_hexagon_interrupt_handler(struct event_context *ctx)
 #endif
 
 	z_hexagon_isr_nesting--;
+
+	if (IS_ENABLED(CONFIG_HEXAGON_HVX) && (z_hexagon_isr_nesting == 0U)) {
+		z_hexagon_hvx_switch();
+	}
 
 	/* Re-enable the interrupt (H2 disables it on delivery) */
 	hexagon_intc_ack(irq_num);
@@ -247,18 +283,13 @@ int arch_irq_connect_dynamic(unsigned int irq, unsigned int priority,
 	}
 
 #ifdef CONFIG_DYNAMIC_INTERRUPTS
-	/* Set up SW ISR table entry atomically with respect to the IRQ */
-	unsigned int key = arch_irq_lock();
-
-	_sw_isr_table[irq].isr = routine;
-	_sw_isr_table[irq].arg = parameter;
-	arch_irq_unlock(key);
+	z_isr_install(irq, routine, parameter);
 #endif
 
 	/* Set interrupt priority */
 	hexagon_irq_priority_set(irq, priority);
 
-	return 0;
+	return irq;
 }
 
 /* Set interrupt priority */

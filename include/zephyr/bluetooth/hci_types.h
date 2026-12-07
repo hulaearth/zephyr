@@ -157,6 +157,8 @@ struct bt_hci_cmd_hdr {
 #define BT_FEAT_2EV3_PKT(feat)                  BT_FEAT_TEST(feat, 0, 5, 5)
 #define BT_FEAT_3EV3_PKT(feat)                  BT_FEAT_TEST(feat, 0, 5, 6)
 #define BT_FEAT_3SLOT_PKT(feat)                 BT_FEAT_TEST(feat, 0, 5, 7)
+/** Test if the Non-Flushable Packet Boundary Flag feature is supported */
+#define BT_FEAT_NON_FLUSH_PB(feat)              BT_FEAT_TEST(feat, 0, 6, 6)
 
 /* LE features */
 #define BT_LE_FEAT_BIT_ENC                      0
@@ -514,6 +516,16 @@ struct bt_hci_cp_accept_sync_conn_req {
 	uint16_t  pkt_type;
 } __packed;
 
+/** HCI Reject Synchronous Connection Request command opcode */
+#define BT_HCI_OP_REJECT_SYNC_CONN_REQ          BT_OP(BT_OGF_LINK_CTRL, 0x002a) /* 0x042a */
+/** HCI Reject Synchronous Connection Request command parameters */
+struct bt_hci_cp_reject_sync_conn_req {
+	/** Address of the device that requests the connection */
+	bt_addr_t bdaddr;
+	/** Reason of the rejection, 0x0D to 0x0F */
+	uint8_t   reason;
+} __packed;
+
 #define BT_HCI_OP_REJECT_CONN_REQ               BT_OP(BT_OGF_LINK_CTRL, 0x000a) /* 0x040a */
 struct bt_hci_cp_reject_conn_req {
 	bt_addr_t bdaddr;
@@ -815,6 +827,18 @@ struct bt_hci_cp_write_class_of_device {
 	uint8_t  class_of_device[3];
 } __packed;
 
+/** Write Automatic Flush Timeout command opcode */
+#define BT_HCI_OP_WRITE_AUTO_FLUSH_TIMEOUT      BT_OP(BT_OGF_BASEBAND, 0x0028) /* 0x0c28 */
+/** Largest Automatic Flush Timeout, 0x07ff x 0.625 ms = 1279.375 ms */
+#define BT_HCI_AUTO_FLUSH_TIMEOUT_MAX           0x07ffU
+/** Write Automatic Flush Timeout command parameters */
+struct bt_hci_cp_write_auto_flush_timeout {
+	/** Connection handle */
+	uint16_t handle;
+	/** Flush timeout in 0.625 ms units, 0x0000 means never flush */
+	uint16_t timeout;
+} __packed;
+
 #define BT_TX_POWER_LEVEL_CURRENT               0x00
 #define BT_TX_POWER_LEVEL_MAX                   0x01
 #define BT_HCI_OP_READ_TX_POWER_LEVEL           BT_OP(BT_OGF_BASEBAND, 0x002d) /* 0x0c2d */
@@ -1058,6 +1082,14 @@ struct bt_hci_cp_configure_data_path {
 
 struct bt_hci_rp_configure_data_path {
 	uint8_t  status;
+} __packed;
+
+/** HCI Set Min Encryption Key Size command opcode */
+#define BT_HCI_OP_SET_MIN_ENCRYPTION_KEY_SIZE   BT_OP(BT_OGF_BASEBAND, 0x0084) /* 0x0c84 */
+/** HCI Set Min Encryption Key Size command parameters */
+struct bt_hci_cp_set_min_encryption_key_size {
+	/** Minimum encryption key size in octets */
+	uint8_t  min_encryption_key_size;
 } __packed;
 
 /* HCI version from Assigned Numbers */
@@ -3362,6 +3394,16 @@ struct bt_hci_evt_data_buf_overflow {
 	uint8_t  link_type;
 } __packed;
 
+/** HCI Max Slots Change event. */
+#define BT_HCI_EVT_MAX_SLOTS_CHANGE             0x1b
+/** HCI Max Slots Change event parameters. */
+struct bt_hci_evt_max_slots_change {
+	/** ACL connection handle. */
+	uint16_t handle;
+	/** Maximum number of slots for locally transmitted Baseband packets: 1, 3 or 5. */
+	uint8_t lmp_max_slots;
+} __packed;
+
 /** HCI Connection Packet Type Changed event. */
 #define BT_HCI_EVT_CONN_PKT_TYPE_CHANGED        0x1d
 /** HCI Connection Packet Type Changed event parameters. */
@@ -4551,6 +4593,8 @@ struct bt_hci_evt_le_conn_rate_change {
 #define BT_EVT_MASK_LINK_KEY_REQ                 BT_EVT_BIT(22)
 #define BT_EVT_MASK_LINK_KEY_NOTIFY              BT_EVT_BIT(23)
 #define BT_EVT_MASK_DATA_BUFFER_OVERFLOW         BT_EVT_BIT(25)
+/** Event mask bit for Max Slots Change event. */
+#define BT_EVT_MASK_MAX_SLOTS_CHANGE             BT_EVT_BIT(26)
 /** Event mask bit for Connection Packet Type Changed event. */
 #define BT_EVT_MASK_CONN_PKT_TYPE_CHANGED        BT_EVT_BIT(28)
 #define BT_EVT_MASK_INQUIRY_RESULT_WITH_RSSI     BT_EVT_BIT(33)

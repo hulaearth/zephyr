@@ -133,10 +133,6 @@ z_thread_return_value_set_with_data(struct k_thread *thread,
 	thread->base.swap_data = data;
 }
 
-#if defined(CONFIG_SMP) && defined(CONFIG_SYS_CLOCK_EXISTS)
-extern void smp_timer_init(void);
-#endif /* CONFIG_SMP && CONFIG_SYS_CLOCK_EXISTS */
-
 extern void z_early_rand_get(uint8_t *buf, size_t length);
 
 #if defined(CONFIG_STACK_POINTER_RANDOM) && (CONFIG_STACK_POINTER_RANDOM != 0)
@@ -198,6 +194,7 @@ void z_mem_manage_boot_finish(void);
 
 
 bool z_handle_obj_poll_events(sys_dlist_t *events, uint32_t state);
+bool z_handle_obj_poll_events_all(sys_dlist_t *events, uint32_t state);
 
 #ifdef CONFIG_PM
 

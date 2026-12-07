@@ -333,6 +333,7 @@ static inline enum net_verdict ipv4_route_packet(struct net_pkt *pkt,
 enum net_verdict net_ipv4_input(struct net_pkt *pkt)
 {
 	NET_PKT_DATA_ACCESS_CONTIGUOUS_DEFINE(ipv4_access, struct net_ipv4_hdr);
+	NET_PKT_DATA_ACCESS_CONTIGUOUS_DEFINE(icmp_access, struct net_icmp_hdr);
 	NET_PKT_DATA_ACCESS_DEFINE(udp_access, struct net_udp_hdr);
 	NET_PKT_DATA_ACCESS_DEFINE(tcp_access, struct net_tcp_hdr);
 	int real_len = net_pkt_get_len(pkt);
@@ -516,11 +517,11 @@ enum net_verdict net_ipv4_input(struct net_pkt *pkt)
 
 	switch (hdr->proto) {
 	case NET_IPPROTO_ICMP:
-		verdict = net_icmpv4_input(pkt, hdr);
-		if (verdict == NET_DROP) {
-			goto drop;
+		proto_hdr.icmp = net_icmpv4_input(pkt, &icmp_access);
+		if (proto_hdr.icmp) {
+			verdict = NET_OK;
 		}
-		return verdict;
+		break;
 #if defined(CONFIG_NET_IPV4_IGMP)
 	case NET_IPPROTO_IGMP:
 		verdict = net_ipv4_igmp_input(pkt, hdr);
@@ -571,7 +572,18 @@ enum net_verdict net_ipv4_input(struct net_pkt *pkt)
 		goto drop;
 	}
 
-	verdict = net_conn_input(pkt, &ip, hdr->proto, &proto_hdr);
+	if (!net_pkt_filter_local_in_recv_ok(pkt)) {
+		NET_DBG("DROP: pkt filter");
+		net_stats_update_filter_rx_local_drop(net_pkt_iface(pkt));
+		goto drop;
+	}
+
+	if (hdr->proto == NET_IPPROTO_ICMP) {
+		verdict = net_icmpv4_process(pkt, hdr, proto_hdr.icmp);
+	} else {
+		verdict = net_conn_input(pkt, &ip, hdr->proto, &proto_hdr);
+	}
+
 	if (verdict != NET_DROP) {
 		return verdict;
 	}
@@ -579,6 +591,51 @@ enum net_verdict net_ipv4_input(struct net_pkt *pkt)
 drop:
 	net_stats_update_ipv4_drop(net_pkt_iface(pkt));
 	return NET_DROP;
+}
+
+bool net_ipv4_has_next_hop(struct net_if *iface, const struct net_in_addr *src,
+			   const struct net_in_addr *dst)
+{
+	struct net_route_entry *route;
+	struct net_in_addr *nexthop;
+	struct net_in_addr gw;
+
+	if (!IS_ENABLED(CONFIG_NET_ARP) || iface == NULL) {
+		return true;
+	}
+
+	if (!(IS_ENABLED(CONFIG_NET_L2_ETHERNET) &&
+	      net_if_l2(iface) == &NET_L2_GET_NAME(ETHERNET)) &&
+	    !net_eth_is_vlan_interface(iface)) {
+		return true;
+	}
+
+	/* The rest follows how net_arp_prepare() picks the address to resolve */
+	if (iface->config.ip.ipv4 == NULL) {
+		return true;
+	}
+
+	if (net_ipv4_is_addr_mcast(dst) || net_ipv4_is_addr_bcast(iface, dst)) {
+		return true;
+	}
+
+	if (IS_ENABLED(CONFIG_NET_IPV4_AUTO) &&
+	    ((src != NULL && net_ipv4_is_ll_addr(src)) || net_ipv4_is_ll_addr(dst))) {
+		return true;
+	}
+
+	if (net_if_ipv4_addr_mask_cmp(iface, dst)) {
+		return true;
+	}
+
+	if (IS_ENABLED(CONFIG_NET_IPV4_ROUTE) &&
+	    net_route_ipv4_get_info(iface, dst, &route, &nexthop)) {
+		return true;
+	}
+
+	gw = net_if_ipv4_get_gw(iface);
+
+	return !net_ipv4_is_addr_unspecified(&gw);
 }
 
 enum net_verdict net_ipv4_prepare_for_send(struct net_pkt *pkt)

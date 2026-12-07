@@ -24,9 +24,12 @@
 #include <zephyr/devicetree/interrupt_controller.h>
 #include <zephyr/shell/shell.h>
 
+#include <zephyr/logging/log.h>
 #include <zephyr/sw_isr_table.h>
 #include <zephyr/drivers/interrupt_controller/riscv_plic.h>
 #include <zephyr/irq.h>
+
+LOG_MODULE_REGISTER(intc_plic, CONFIG_LOG_DEFAULT_LEVEL);
 
 #define PLIC_BASE_ADDR(n) DT_INST_REG_ADDR(n)
 /*
@@ -214,7 +217,7 @@ static inline mem_addr_t get_pending_reg(const struct device *dev, uint32_t loca
  */
 static inline const struct device *get_plic_dev_from_irq(uint32_t irq)
 {
-#ifdef CONFIG_DYNAMIC_INTERRUPTS
+#if DT_NUM_INST_STATUS_OKAY(DT_DRV_COMPAT) > 1
 	return z_get_sw_isr_device_from_irq(irq);
 #else
 	return DEVICE_DT_INST_GET(0);
@@ -393,10 +396,13 @@ void riscv_plic_irq_set_pending(uint32_t irq)
 	const struct device *dev = get_plic_dev_from_irq(irq);
 	const uint32_t local_irq = irq_from_level_2(irq);
 	mem_addr_t pend_addr = get_pending_reg(dev, local_irq);
-	uint32_t pend_value = sys_read32(pend_addr);
 
-	WRITE_BIT(pend_value, local_irq & PLIC_REG_MASK, true);
-	sys_write32(pend_value, pend_addr);
+	/*
+	 * The Andes NCEPLIC100 pending registers are write-1-to-set, and writing 0
+	 * doesn't clear a pending bit, so write the pending register directly
+	 * instead of a read-modify-write.
+	 */
+	sys_write32(BIT(local_irq & PLIC_REG_MASK), pend_addr);
 }
 #endif /* CONFIG_PLIC_SUPPORTS_SOFT_INTERRUPT */
 
@@ -425,6 +431,16 @@ unsigned int riscv_plic_get_irq(void)
 const struct device *riscv_plic_get_dev(void)
 {
 	return save_dev[arch_curr_cpu()->id];
+}
+
+void z_riscv_log_saved_info(unsigned long cause)
+{
+	if (cause == (IS_ENABLED(CONFIG_RISCV_S_MODE) ? RISCV_IRQ_SEXT : RISCV_IRQ_MEXT)) {
+		unsigned int irq = riscv_plic_get_irq();
+		const struct device *dev = riscv_plic_get_dev();
+
+		LOG_ERR("PLIC interrupt line causing the IRQ: %u (%p)", irq, dev);
+	}
 }
 
 #ifdef CONFIG_PLIC_IRQ_AFFINITY

@@ -248,10 +248,26 @@ static void update_txtime_stats_detail(struct net_pkt *pkt,
 	}
 }
 
+/* The context callback counts one UDP datagram, count the rest of a block
+ * the interface takes as it is.
+ */
+static void gso_update_udp_sent(struct net_context *context, uint16_t segs)
+{
+	if (segs <= 1U || !IS_ENABLED(CONFIG_NET_STATISTICS_UDP) || context == NULL ||
+	    net_context_get_proto(context) != NET_IPPROTO_UDP) {
+		return;
+	}
+
+	while (segs-- > 1U) {
+		net_stats_update_udp_sent(net_context_get_iface(context));
+	}
+}
+
 static void net_if_tx(struct net_if *iface, struct net_pkt *pkt)
 {
 	struct net_linkaddr ll_dst = { 0 };
 	struct net_context *context;
+	uint16_t segs = 1U;
 	uint32_t create_time;
 	int status;
 
@@ -275,6 +291,10 @@ static void net_if_tx(struct net_if *iface, struct net_pkt *pkt)
 	}
 
 	context = net_pkt_context(pkt);
+
+	if (net_pkt_gso_type(pkt) != NET_GSO_NONE) {
+		segs = net_gso_segment_count(pkt);
+	}
 
 	if (net_if_flag_is_set(iface, NET_IF_LOWER_UP)) {
 		if (IS_ENABLED(CONFIG_NET_PKT_TXTIME_STATS) ||
@@ -349,6 +369,7 @@ static void net_if_tx(struct net_if *iface, struct net_pkt *pkt)
 			context, status);
 
 		net_context_send_cb(context, status);
+		gso_update_udp_sent(context, segs);
 	}
 
 	if (ll_dst.len > 0) {
@@ -452,6 +473,12 @@ static inline void init_iface(struct net_if *iface)
 
 	NET_ASSERT(dev != NULL);
 
+	/* The interface stays in the list when its device is not ready, and
+	 * code that walks all interfaces still takes these locks.
+	 */
+	k_mutex_init(&iface->lock);
+	k_mutex_init(&iface->tx_lock);
+
 	if (!device_is_ready(dev)) {
 		NET_ERR("Iface %p device not ready", iface);
 		return;
@@ -478,9 +505,6 @@ static inline void init_iface(struct net_if *iface)
 #ifdef CONFIG_USERSPACE
 	k_object_init(iface);
 #endif
-
-	k_mutex_init(&iface->lock);
-	k_mutex_init(&iface->tx_lock);
 
 	api->init(iface);
 
@@ -516,8 +540,46 @@ static enum net_verdict loopback_prepare_for_send(struct net_pkt *pkt,
 }
 #endif /* CONFIG_NET_LOOPBACK_FRAGMENT */
 
-enum net_verdict net_if_try_send_data(struct net_if *iface, struct net_pkt *pkt,
-				      k_timeout_t timeout)
+struct gso_queue {
+	struct net_if *iface;
+	k_timepoint_t end;
+};
+
+static void gso_queue_segment(struct net_pkt *seg, void *user_data)
+{
+	struct gso_queue *q = user_data;
+
+	net_gso_update_sent_stats(seg, 1U);
+	net_if_try_queue_tx(q->iface, seg, sys_timepoint_timeout(q->end));
+}
+
+/* Queue a block that passed the IP checks. A block the interface cannot take
+ * is split here, before anything is queued, so that a sender waits for free
+ * packets like a sender of separate datagrams does. The datagrams are counted
+ * as IP sent as they are queued.
+ *
+ * Returns 0 when the block was consumed, or a negative errno if nothing of it
+ * could be sent. The caller still owns the block then.
+ */
+static int net_if_queue_tx_gso(struct net_if *iface, struct net_pkt *pkt,
+				k_timeout_t timeout)
+{
+	struct gso_queue q = {
+		.iface = iface,
+		.end = sys_timepoint_calc(timeout),
+	};
+
+	if (!net_gso_needs_split(iface, pkt)) {
+		net_gso_update_sent_stats(pkt, net_gso_segment_count(pkt));
+		net_if_try_queue_tx(iface, pkt, timeout);
+		return 0;
+	}
+
+	return net_gso_segment(pkt, false, timeout, gso_queue_segment, &q);
+}
+
+enum net_verdict net_if_try_send_data_err(struct net_if *iface, struct net_pkt *pkt,
+					  k_timeout_t timeout, int *err)
 {
 	const struct net_l2 *l2;
 	struct net_context *context = net_pkt_context(pkt);
@@ -628,10 +690,31 @@ done:
 		}
 	} else if (verdict == NET_OK) {
 		/* Packet is ready to be sent by L2, let's queue */
-		net_if_try_queue_tx(iface, pkt, timeout);
+		if (net_pkt_gso_type(pkt) != NET_GSO_NONE) {
+			int ret = net_if_queue_tx_gso(iface, pkt, timeout);
+
+			/* The send call reports this error itself, as it does
+			 * when a separate datagram cannot be allocated, so
+			 * the callbacks are not called.
+			 */
+			if (ret < 0) {
+				*err = ret;
+				verdict = NET_DROP;
+			}
+		} else {
+			net_if_try_queue_tx(iface, pkt, timeout);
+		}
 	}
 
 	return verdict;
+}
+
+enum net_verdict net_if_try_send_data(struct net_if *iface, struct net_pkt *pkt,
+				      k_timeout_t timeout)
+{
+	int err;
+
+	return net_if_try_send_data_err(iface, pkt, timeout, &err);
 }
 #endif /* CONFIG_NET_NATIVE */
 
@@ -920,7 +1003,7 @@ static void iface_router_update_timer(uint32_t now)
 	if (new_delay == UINT32_MAX) {
 		k_work_cancel_delayable(&router_timer);
 	} else {
-		k_work_reschedule(&router_timer, K_MSEC(new_delay));
+		net_work_reschedule(&router_timer, K_MSEC(new_delay));
 	}
 
 	k_mutex_unlock(&global_lock);
@@ -1613,7 +1696,7 @@ static void dad_queue(struct net_if_addr *ifaddr)
 
 	/* FUTURE: use schedule, not reschedule. */
 	if (!k_work_delayable_remaining_get(&dad_timer)) {
-		k_work_reschedule(&dad_timer, K_MSEC(DAD_TIMEOUT));
+		net_work_reschedule(&dad_timer, K_MSEC(DAD_TIMEOUT));
 	}
 }
 
@@ -1649,7 +1732,7 @@ static void dad_timeout(struct k_work *work)
 	}
 
 	if ((ifaddr != NULL) && (delay > 0)) {
-		k_work_reschedule(&dad_timer, K_MSEC((uint32_t)delay));
+		net_work_reschedule(&dad_timer, K_MSEC((uint32_t)delay));
 	}
 
 	k_mutex_unlock(&global_lock);
@@ -1937,13 +2020,14 @@ static void rs_timeout(struct k_work *work)
 	}
 
 	if ((ipv6 != NULL) && (delay > 0)) {
-		k_work_reschedule(&rs_timer, K_MSEC(ipv6->rs_start +
-						    RS_TIMEOUT - current_time));
+		net_work_reschedule(&rs_timer, K_MSEC(ipv6->rs_start +
+						      RS_TIMEOUT - current_time));
 	}
 
 	k_mutex_unlock(&global_lock);
 
-	SYS_SLIST_FOR_EACH_CONTAINER(&expired_list, ipv6, rs_node) {
+	/* net_if_start_rs() puts the node back on active_rs_timers. */
+	SYS_SLIST_FOR_EACH_CONTAINER_SAFE(&expired_list, ipv6, next, rs_node) {
 		struct net_if *iface = NULL;
 
 		/* Did not receive RA yet. */
@@ -2000,7 +2084,7 @@ void net_if_start_rs(struct net_if *iface)
 
 		/* FUTURE: use schedule, not reschedule. */
 		if (!k_work_delayable_remaining_get(&rs_timer)) {
-			k_work_reschedule(&rs_timer, K_MSEC(RS_TIMEOUT));
+			net_work_reschedule(&rs_timer, K_MSEC(RS_TIMEOUT));
 		}
 	}
 
@@ -2238,7 +2322,7 @@ static void address_lifetime_timeout(struct k_work *work)
 	if (next_update != UINT32_MAX) {
 		NET_DBG("Waiting for %d ms", (int32_t)next_update);
 
-		k_work_reschedule(&address_lifetime_timer, K_MSEC(next_update));
+		net_work_reschedule(&address_lifetime_timer, K_MSEC(next_update));
 	}
 
 	k_mutex_unlock(&global_lock);
@@ -2272,7 +2356,7 @@ static void address_start_timer(struct net_if_addr *ifaddr, uint32_t vlifetime)
 			 &ifaddr->lifetime.node);
 
 	net_timeout_set(&ifaddr->lifetime, vlifetime, k_uptime_get_32());
-	k_work_reschedule(&address_lifetime_timer, K_NO_WAIT);
+	net_work_reschedule(&address_lifetime_timer, K_NO_WAIT);
 }
 #else /* CONFIG_NET_NATIVE_IPV6 */
 #define address_start_timer(...)
@@ -3156,7 +3240,7 @@ static void prefix_lifetime_expired(struct net_if_ipv6_prefix *ifprefix)
 	ifprefix->is_used = false;
 
 	if (net_if_config_ipv6_get(ifprefix->iface, &ipv6) < 0) {
-		return;
+		goto out;
 	}
 
 	/* Remove also all auto addresses if the they have the same prefix.
@@ -3179,6 +3263,7 @@ static void prefix_lifetime_expired(struct net_if_ipv6_prefix *ifprefix)
 		net_mgmt_event_notify(NET_EVENT_IPV6_PREFIX_DEL, ifprefix->iface);
 	}
 
+out:
 	net_if_unlock(ifprefix->iface);
 }
 
@@ -3236,7 +3321,7 @@ static void prefix_lifetime_timeout(struct k_work *work)
 	}
 
 	if (next_update != UINT32_MAX) {
-		k_work_reschedule(&prefix_lifetime_timer, K_MSEC(next_update));
+		net_work_reschedule(&prefix_lifetime_timer, K_MSEC(next_update));
 	}
 
 	k_mutex_unlock(&global_lock);
@@ -3257,7 +3342,7 @@ static void prefix_start_timer(struct net_if_ipv6_prefix *ifprefix,
 			 &ifprefix->lifetime.node);
 
 	net_timeout_set(&ifprefix->lifetime, lifetime, k_uptime_get_32());
-	k_work_reschedule(&prefix_lifetime_timer, K_NO_WAIT);
+	net_work_reschedule(&prefix_lifetime_timer, K_NO_WAIT);
 
 	k_mutex_unlock(&global_lock);
 }
@@ -3869,10 +3954,9 @@ static bool use_public_address(bool prefer_public, bool is_temporary,
 }
 
 static struct net_in6_addr *net_if_ipv6_get_best_match(struct net_if *iface,
-						   const struct net_in6_addr *dst,
-						   uint8_t prefix_len,
-						   uint8_t *best_so_far,
-						   int flags)
+						       const struct net_in6_addr *dst,
+						       uint8_t prefix_len, uint8_t *best_so_far,
+						       int flags, bool vpn_subnet_only)
 {
 	enum net_addr_state addr_state = NET_ADDR_ANY_STATE;
 	struct net_if_ipv6 *ipv6 = iface->config.ip.ipv6;
@@ -3899,16 +3983,11 @@ static struct net_in6_addr *net_if_ipv6_get_best_match(struct net_if *iface,
 			continue;
 		}
 
-		if (!IS_ENABLED(CONFIG_NET_IPV6_ROUTE) && IS_ENABLED(CONFIG_NET_VPN)) {
-			/* If the IPv6 routing is disabled, then do some extra checks which
-			 * try to route the packet to correct network interface. Preferably
-			 * the IP routing should direct the packet to correct interface so this
-			 * extra check is not needed. Without this the IPv6 packets might go
-			 * to VPN interface for subnets that are not on the same subnet as the
-			 * VPN interface which typically is not desired.
-			 *
-			 * For the VPN interface, we need to check if
-			 * address matches exactly the address of the interface.
+		if (IS_ENABLED(CONFIG_NET_VPN) && vpn_subnet_only) {
+			/* An address of a VPN interface is used only for destinations in
+			 * its own subnet. Without this, the longest prefix match can pick
+			 * the tunnel address for a destination on another network, the
+			 * VPN peer endpoint included, which typically is not desired.
 			 */
 #if defined(CONFIG_NET_NATIVE_IPV6)
 			if (net_if_l2(iface) == &NET_L2_GET_NAME(VIRTUAL) &&
@@ -4104,20 +4183,20 @@ const struct net_in6_addr *net_if_ipv6_select_src_addr_hint(struct net_if *dst_i
 		}
 #endif /* CONFIG_NET_NATIVE_IPV6 */
 
-		/* If caller has supplied interface, then use that */
+		/* If caller has supplied interface, then use that. Otherwise,
+		 * as neither the caller nor the route table picked an
+		 * interface, a VPN interface address is no candidate outside
+		 * its own subnet.
+		 */
 		if (dst_iface) {
-			src = net_if_ipv6_get_best_match(dst_iface, dst,
-							 prefix_len,
-							 &best_match,
-							 flags);
+			src = net_if_ipv6_get_best_match(dst_iface, dst, prefix_len, &best_match,
+							 flags, !IS_ENABLED(CONFIG_NET_IPV6_ROUTE));
 		} else {
 			STRUCT_SECTION_FOREACH(net_if, iface) {
 				struct net_in6_addr *addr;
 
-				addr = net_if_ipv6_get_best_match(iface, dst,
-								  prefix_len,
-								  &best_match,
-								  flags);
+				addr = net_if_ipv6_get_best_match(iface, dst, prefix_len,
+								  &best_match, flags, true);
 				if (addr) {
 					src = addr;
 				}
@@ -4770,7 +4849,7 @@ static inline bool is_proper_ipv4_address(struct net_if_addr *addr)
 static struct net_in_addr *net_if_ipv4_get_best_match(struct net_if *iface,
 						      const struct net_in_addr *dst,
 						      uint8_t *best_so_far, bool ll,
-						      bool allow_loopback)
+						      bool allow_loopback, bool vpn_subnet_only)
 {
 	struct net_if_ipv4 *ipv4;
 	struct net_in_addr *src = NULL;
@@ -4803,16 +4882,11 @@ static struct net_in_addr *net_if_ipv4_get_best_match(struct net_if *iface,
 			continue;
 		}
 
-		if (!IS_ENABLED(CONFIG_NET_IPV4_ROUTE) && IS_ENABLED(CONFIG_NET_VPN)) {
-			/* If the IPv4 routing is disabled, then do some extra checks which
-			 * try to route the packet to correct network interface. Preferably
-			 * the IP routing should direct the packet to correct interface so this
-			 * extra check is not needed. Without this the IPv4 packets might go
-			 * to VPN interface for subnets that are not on the same subnet as the
-			 * VPN interface which typically is not desired.
-			 *
-			 * For the VPN interface, we need to check if the IPv4
-			 * address matches exactly the address of the interface.
+		if (IS_ENABLED(CONFIG_NET_VPN) && vpn_subnet_only) {
+			/* An address of a VPN interface is used only for destinations in
+			 * its own subnet. Without this, the longest prefix match can pick
+			 * the tunnel address for a destination on another network, the
+			 * VPN peer endpoint included, which typically is not desired.
 			 */
 			if (net_if_l2(iface) == &NET_L2_GET_NAME(VIRTUAL) &&
 			    (net_virtual_get_iface_capabilities(iface) &
@@ -4929,16 +5003,21 @@ const struct net_in_addr *net_if_ipv4_select_src_addr(struct net_if *dst_iface,
 
 	if (!net_ipv4_is_ll_addr(dst)) {
 
-		/* If caller has supplied interface, then use that */
+		/* If caller has supplied interface, then use that. Otherwise,
+		 * as neither the caller nor the route table picked an
+		 * interface, a VPN interface address is no candidate outside
+		 * its own subnet.
+		 */
 		if (dst_iface) {
 			src = net_if_ipv4_get_best_match(dst_iface, dst, &best_match, false,
-							 allow_loopback);
+							 allow_loopback,
+							 !IS_ENABLED(CONFIG_NET_IPV4_ROUTE));
 		} else {
 			STRUCT_SECTION_FOREACH(net_if, iface) {
 				struct net_in_addr *addr;
 
 				addr = net_if_ipv4_get_best_match(iface, dst, &best_match, false,
-								  allow_loopback);
+								  allow_loopback, true);
 				if (addr) {
 					src = addr;
 				}
@@ -4953,7 +5032,7 @@ const struct net_in_addr *net_if_ipv4_select_src_addr(struct net_if *dst_iface,
 
 			STRUCT_SECTION_FOREACH(net_if, iface) {
 				addr = net_if_ipv4_get_best_match(iface, dst, &best_match, true,
-								  allow_loopback);
+								  allow_loopback, true);
 				if (addr) {
 					src = addr;
 				}
@@ -4964,7 +5043,7 @@ const struct net_in_addr *net_if_ipv4_select_src_addr(struct net_if *dst_iface,
 			 * no better match on any other interface.
 			 */
 			addr = net_if_ipv4_get_best_match(net_if_get_default(), dst, &best_match,
-							  true, allow_loopback);
+							  true, allow_loopback, true);
 			if (addr) {
 				src = addr;
 			}
@@ -7444,6 +7523,19 @@ struct net_if *net_if_get_wifi_sap(void)
 
 	/* If no STA interface is found, return the first WiFi interface */
 	return net_if_get_first_wifi();
+}
+
+struct net_if *net_if_get_wifi_nan(void)
+{
+#ifdef CONFIG_WIFI_NM
+	STRUCT_SECTION_FOREACH(net_if, iface) {
+		if (net_if_is_wifi(iface) &&
+		    (wifi_nm_get_type_iface(iface) & BIT(WIFI_TYPE_NAN)) != 0U) {
+			return iface;
+		}
+	}
+#endif
+	return NULL;
 }
 
 int net_if_get_name(struct net_if *iface, char *buf, int len)

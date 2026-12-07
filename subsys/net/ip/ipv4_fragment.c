@@ -64,8 +64,8 @@ static struct net_ipv4_reassembly *ipv4_reassembly_get(uint16_t id, const uint8_
 		return NULL;
 	}
 
-	k_work_reschedule(&ipv4_reassembly[avail].timer,
-			  K_SECONDS(CONFIG_NET_IPV4_FRAGMENT_TIMEOUT));
+	net_work_reschedule(&ipv4_reassembly[avail].timer,
+			    K_SECONDS(CONFIG_NET_IPV4_FRAGMENT_TIMEOUT));
 
 	net_ipv4_addr_copy_raw(ipv4_reassembly[avail].src.s4_addr, src);
 	net_ipv4_addr_copy_raw(ipv4_reassembly[avail].dst.s4_addr, dst);
@@ -722,6 +722,20 @@ enum net_verdict net_ipv4_prepare_for_send_fragment(struct net_pkt *pkt)
 use_interface_mtu:
 			mtu = net_if_get_mtu(net_pkt_iface(pkt));
 			mtu = MAX(NET_IPV4_MTU, mtu);
+		}
+
+		/* A block is split into datagrams before the driver and is
+		 * never fragmented. Its datagrams no longer fit if the path
+		 * MTU dropped after the send call.
+		 */
+		if (net_pkt_gso_type(pkt) != NET_GSO_NONE) {
+			if (net_gso_max_segment_len(pkt) > mtu) {
+				LOG_DBG("GSO segment %zu larger than MTU %u",
+					net_gso_max_segment_len(pkt), mtu);
+				return NET_DROP;
+			}
+
+			return NET_OK;
 		}
 
 		if (pkt_len > mtu) {

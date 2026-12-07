@@ -82,6 +82,18 @@
 			clock-div = <1>;
 			#clock-cells = <0>;
 		};
+
+		pll_clk1: pll-clk1 {
+			compatible = "fixed-clock";
+			clock-frequency = <DT_FREQ_M(800)>;
+			#clock-cells = <0>;
+		};
+
+		syst_refclk: syst-refclk {
+			compatible = "fixed-clock";
+			clock-frequency = <DT_FREQ_M(100)>;
+			#clock-cells = <0>;
+		};
 	};
 
 	soc: soc {
@@ -115,6 +127,33 @@
 			compatible = "alif,pinctrl";
 			reg = <0x1a603000 0x1000>, <0x42007000 0x1000>;
 			reg-names = "pinctrl", "lpgpio_pinctrl";
+		};
+
+		/* PHY power switches in the VBAT PWR_CTRL register */
+		phy_pwr: regulator@1a609008 {
+			compatible = "alif,phy-regulator";
+			reg = <0x1a609008 0x4>;
+			status = "disabled";
+
+			mipi_tx_dphy_reg: mipi-tx-dphy {
+				en-offset = <0>;
+			};
+
+			mipi_rx_dphy_reg: mipi-rx-dphy {
+				en-offset = <4>;
+			};
+
+			mipi_pll_dphy_reg: mipi-pll-dphy {
+				en-offset = <8>;
+			};
+
+			ldo_phy_reg: ldo-phy {
+				en-offset = <12>;
+			};
+
+			usb_phy_reg: usb-phy {
+				en-offset = <16>;
+			};
 		};
 
 		/*

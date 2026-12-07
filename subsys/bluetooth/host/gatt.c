@@ -1110,6 +1110,14 @@ static void bt_gatt_identity_resolved(struct bt_conn *conn, const bt_addr_le_t *
 
 static void bt_gatt_pairing_complete(struct bt_conn *conn, bool bonded)
 {
+	/* Pairings over BR/EDR are reported too. GATT has no state for a
+	 * BR/EDR peer, and the address below is in the LE part of the
+	 * connection object.
+	 */
+	if (!bt_conn_is_le(conn)) {
+		return;
+	}
+
 	if (bonded) {
 		/* Store the ccc and cf data */
 		gatt_store_ccc(conn->id, gatt_conn_dst(conn));
@@ -5303,12 +5311,11 @@ int bt_gatt_write_without_response_cb(struct bt_conn *conn, uint16_t handle,
 #endif
 
 	if (sign) {
-		buf = bt_att_create_pdu(conn, BT_ATT_OP_SIGNED_WRITE_CMD,
-					sizeof(*cmd) + length + 12);
-	} else {
-		buf = bt_att_create_pdu(conn, BT_ATT_OP_WRITE_CMD,
-					sizeof(*cmd) + length);
+		/* Data signing was removed in Core Specification 6.3 */
+		return -ENOTSUP;
 	}
+
+	buf = bt_att_create_pdu(conn, BT_ATT_OP_WRITE_CMD, sizeof(*cmd) + length);
 	if (!buf) {
 		return -ENOMEM;
 	}
@@ -6231,6 +6238,18 @@ void bt_gatt_att_max_mtu_changed(struct bt_conn *conn, uint16_t tx, uint16_t rx)
 	SYS_SLIST_FOR_EACH_CONTAINER_SAFE(&callback_list, cb, tmp, node) {
 		if (cb->att_mtu_updated) {
 			cb->att_mtu_updated(conn, tx, rx);
+		}
+	}
+}
+
+void bt_gatt_execute_write_ended(struct bt_conn *conn,
+				 enum bt_gatt_execute_write_outcome outcome, uint8_t att_err)
+{
+	struct bt_gatt_cb *cb, *tmp;
+
+	SYS_SLIST_FOR_EACH_CONTAINER_SAFE(&callback_list, cb, tmp, node) {
+		if (cb->execute_write_ended != NULL) {
+			cb->execute_write_ended(conn, outcome, att_err);
 		}
 	}
 }

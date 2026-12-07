@@ -15,5 +15,14 @@ supported:
   - adc
   - arduino_gpio
   - can
+  - counter
+  - crc
   - gpio
+  - hwinfo
+  - i2s
+  - netif:eth
+  - ptp_clock
+  - pwm
+  - rtc
+  - wuc
 vendor: nxp

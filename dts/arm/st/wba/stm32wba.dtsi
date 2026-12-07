@@ -596,6 +596,8 @@
 		radio: radio@48020000 {
 			compatible = "st,stm32wba-radio";
 			reg = <0x48020000 DT_SIZE_K(4)>;
+			clocks = <&rcc STM32_CLOCK(AHB5, 0)>;
+			resets = <&rctl STM32_RESET(AHB5, 0)>;
 
 			interrupt-names = "radio";
 
@@ -630,7 +632,7 @@
 		status = "disabled";
 	};
 
-	swj_port: swj_port {
+	swj_port: swj-port {
 		compatible = "swj-connector";
 		pinctrl-0 = <&debug_jtms_swdio_pa13 &debug_jtck_swclk_pa14
 			     &debug_jtdi_pa15 &debug_jtdo_swo_pb3

@@ -72,30 +72,6 @@ LOG_MODULE_REGISTER(dma_stm32, CONFIG_DMA_LOG_LEVEL);
 #define STM32_DMA_GET_CHANNEL(dmax, idx) (dmax), dma_stm32_id_to_stream(idx)
 #endif /* CONFIG_STM32_HAL2 */
 
-#if defined(CONFIG_SOC_STM32WBA23XX) || defined(CONFIG_SOC_STM32WBA25XX)
-/*
- * TODO: remove this as soon as possible!!!
- *
- * Workaround for defect in STM32CubeWBA v1.10.0: LL_DMA_SetDestIncMode()
- * function is wrongly gated behind #ifdef GPDMA1, which prevents its use
- * on STM32WBA2x SoCs. Implement the function in baremetal here instead.
- *
- * ST Internal Reference: HAL1-28329
- */
-#include <stm32_bitops.h>
-
-static inline void ll_dma_set_dest_inc_mode(DMA_TypeDef *DMAx, uint32_t Channel, uint32_t DestInc)
-{
-	uintptr_t dmac_base = (uintptr_t)DMAx;
-	DMA_Channel_TypeDef *dma_ch = (void *)(dmac_base + LL_DMA_CH_OFFSET_TAB[Channel]);
-
-	stm32_reg_modify_bits(&dma_ch->CTR1, DMA_CTR1_DINC, DestInc);
-}
-#else
-/* NOTE: must use a passthrough macro because signature isn't stable across series */
-#define ll_dma_set_dest_inc_mode LL_DMA_SetDestIncMode
-#endif /* CONFIG_SOC_STM32WBA23XX || CONFIG_SOC_STM32WBA25XX */
-
 static const uint32_t table_src_size[] = {
 	STM32_DMA_SRC_DATA_WIDTH_BYTE,
 	STM32_DMA_SRC_DATA_WIDTH_HALFWORD,
@@ -393,7 +369,43 @@ static int dma_stm32_get_direction(enum dma_channel_direction direction,
 	return 0;
 }
 
-#ifndef CONFIG_STM32_HAL2
+#ifdef CONFIG_STM32_HAL2
+int dma_stm32_configure_zcfg(const struct device *dma, const struct dma_config *zephyr_config,
+			     hal_dma_handle_t *hdma, hal_dma_src_addr_increment_t source_addr_adj,
+			     hal_dma_dest_addr_increment_t dest_addr_adj)
+{
+	hal_dma_direct_xfer_config_t xfer_cfg = {0};
+	uint32_t dir, prio;
+	int ret;
+
+	__ASSERT_NO_MSG(dma != NULL && zephyr_config != NULL);
+
+	xfer_cfg.request = (hal_dma_request_source_t)zephyr_config->dma_slot;
+	xfer_cfg.src_inc = source_addr_adj;
+	xfer_cfg.dest_inc = dest_addr_adj;
+	xfer_cfg.src_data_width = HAL_DMA_SRC_DATA_WIDTH_BYTE;
+	xfer_cfg.dest_data_width = HAL_DMA_DEST_DATA_WIDTH_BYTE;
+
+	ret = dma_stm32_get_direction(zephyr_config->channel_direction, &dir);
+	if (ret < 0) {
+		return ret;
+	}
+	xfer_cfg.direction = (hal_dma_direction_t)dir;
+
+	ret = dma_stm32_get_priority(zephyr_config->channel_priority, &prio);
+	if (ret < 0) {
+		return ret;
+	}
+	xfer_cfg.priority = (hal_dma_priority_t)prio;
+
+	if (HAL_DMA_SetConfigDirectXfer(hdma, &xfer_cfg) != HAL_OK) {
+		LOG_ERR("DMA configuration failed");
+		return -EIO;
+	}
+
+	return 0;
+}
+#else /* CONFIG_STM32_HAL2 */
 static int dma_stm32_hal_map_data_size(uint32_t z_size, uint32_t *hal_size, uint32_t hal_byte,
 				       uint32_t hal_halfword, uint32_t hal_word)
 {
@@ -602,6 +614,8 @@ static int dma_stm32_configure(const struct device *dev,
 		stream->dma_callback = config->dma_callback;
 		stream->user_data = config->user_data;
 		return 0;
+	} else {
+		stream->hal_override = false;
 	}
 
 	if (config->head_block->block_size > DMA_STM32_MAX_DATA_ITEMS) {
@@ -732,11 +746,11 @@ static int dma_stm32_configure(const struct device *dev,
 	/* This part is for dest */
 	switch (config->head_block->dest_addr_adj) {
 	case DMA_ADDR_ADJ_INCREMENT:
-		ll_dma_set_dest_inc_mode(STM32_DMA_GET_CHANNEL(dma, id),
+		LL_DMA_SetDestIncMode(STM32_DMA_GET_CHANNEL(dma, id),
 				      STM32_DMA_DEST_ADDR_INCREMENTED);
 		break;
 	case DMA_ADDR_ADJ_NO_CHANGE:
-		ll_dma_set_dest_inc_mode(STM32_DMA_GET_CHANNEL(dma, id), STM32_DMA_DEST_ADDR_FIXED);
+		LL_DMA_SetDestIncMode(STM32_DMA_GET_CHANNEL(dma, id), STM32_DMA_DEST_ADDR_FIXED);
 		break;
 	case DMA_ADDR_ADJ_DECREMENT:
 		return -ENOTSUP;
@@ -842,6 +856,32 @@ static int dma_stm32_configure(const struct device *dev,
 			/* Set Config burst to 8 for Src and Dest on this Channel */
 			LL_DMA_ConfigBurstLength(STM32_DMA_GET_CHANNEL(dma, id), 8, 8);
 		}
+	}
+#elif defined(CONFIG_SOC_SERIES_STM32H7PX)
+	if (dma == HPDMA1) {
+		const uint32_t xfer_dir = config->channel_direction;
+		uint32_t src_port, dst_port;
+
+		/*
+		 * Master Port 0 (AXI) has access to FLASH and SRAM.
+		 * Master Port 1 (AHB) has access to peripherals.
+		 * (this is heavily simplified but sufficient for now)
+		 */
+		if (xfer_dir == MEMORY_TO_MEMORY) {
+			src_port = LL_DMA_SRC_ALLOCATED_PORT0;
+			dst_port = LL_DMA_DEST_ALLOCATED_PORT0;
+		} else if (xfer_dir == MEMORY_TO_PERIPHERAL) {
+			src_port = LL_DMA_SRC_ALLOCATED_PORT0;
+			dst_port = LL_DMA_DEST_ALLOCATED_PORT1;
+		} else if (xfer_dir == PERIPHERAL_TO_MEMORY) {
+			src_port = LL_DMA_SRC_ALLOCATED_PORT1;
+			dst_port = LL_DMA_DEST_ALLOCATED_PORT0;
+		} else {
+			CODE_UNREACHABLE;
+		}
+
+		LL_DMA_SetSrcAllocatedPort(STM32_DMA_GET_CHANNEL(dma, id), src_port);
+		LL_DMA_SetDestAllocatedPort(STM32_DMA_GET_CHANNEL(dma, id), dst_port);
 	}
 #endif /* CONFIG_SOC_SERIES_STM32H7RSX */
 
@@ -987,6 +1027,8 @@ static int dma_stm32_stop(const struct device *dev, uint32_t id)
 
 	/* Repeated stop : return now if channel is already stopped */
 	if (!stm32_dma_is_enabled_stream(dma, id)) {
+		/* A stream configured but never started is released too */
+		stream->busy = false;
 		return 0;
 	}
 

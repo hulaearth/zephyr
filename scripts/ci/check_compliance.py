@@ -327,7 +327,7 @@ class CheckPatch(ComplianceTest):
     """
 
     name = "Checkpatch"
-    doc = zephyr_doc_detail_builder("/contribute/guidelines.html#coding-style")
+    doc = zephyr_doc_detail_builder("/contribute/style/index.html#checkpatch")
 
     def run(self):
         checkpatch = ZEPHYR_BASE / 'scripts' / 'checkpatch.pl'
@@ -442,7 +442,7 @@ class ClangFormatCheck(ComplianceTest):
     """
 
     name = "ClangFormat"
-    doc = zephyr_doc_detail_builder("/contribute/guidelines.html#clang-format")
+    doc = zephyr_doc_detail_builder("/contribute/style/index.html#clang-format")
 
     def _process_patch_error(self, file: str, patch: unidiff.PatchedFile):
         for hunk in patch:
@@ -1003,7 +1003,7 @@ class KconfigCheck(ComplianceTest):
                 fp.write('\t bool\n')
                 for qualifier in list_boards.board_v2_qualifiers(board):
                     board_str = (
-                        'BOARD_' + board.name + '_' + re.sub(r"[^a-zA-Z0-9_]", "_", qualifier)
+                        'BOARD_' + re.sub(r"[^a-zA-Z0-9_]", "_", board.name + '/' + qualifier)
                     ).upper()
                     fp.write('config  ' + board_str + '\n')
                     fp.write('\t bool\n')
@@ -1407,6 +1407,256 @@ Found disallowed Kconfig symbol in SoC Kconfig files: {sym_name:35}
 {reason}
 """,
                     )
+
+    # This check is not ran globally in all Kconfig checks and must be explicity ran by tests
+    def check_redefined_board_kconfigs(self):
+        """
+        Checks for boards that re-define board Kconfigs which the build system automatically
+        defines
+        """
+        kconfiglib_dir = tempfile.mkdtemp(prefix="kconfiglib_")
+
+        # Put the Kconfiglib path first to make sure no local Kconfiglib version is
+        # used
+        kconfig_path = ZEPHYR_BASE / "scripts" / "kconfig"
+        if not kconfig_path.exists():
+            self.error(kconfig_path + " not found")
+
+        sys.path.insert(0, str(kconfig_path))
+        # Import globally so that e.g. kconfiglib.Symbol can be referenced in
+        # tests
+        global kconfiglib
+        import kconfiglib
+
+        # Look up Kconfig files relative to ZEPHYR_BASE
+        os.environ["srctree"] = str(ZEPHYR_BASE)  # noqa: SIM112
+
+        # Parse the entire Kconfig tree, to make sure we see all symbols
+        os.environ["SOC_DIR"] = "soc/"
+        os.environ["ARCH_DIR"] = "arch/"
+        os.environ["BOARD"] = "boards"
+        os.environ["ARCH"] = "*"
+        os.environ["KCONFIG_BINARY_DIR"] = kconfiglib_dir
+        os.environ['DEVICETREE_CONF'] = "dummy"
+        kconfig_env_file = os.path.join(kconfiglib_dir, "kconfig_module_dirs.env")
+        settings_file = os.path.join(kconfiglib_dir, "settings_file.txt")
+
+        try:
+            # For multi repo support
+            self.get_modules(
+                kconfig_env_file,
+                os.path.join(kconfiglib_dir, "Kconfig.modules"),
+                os.path.join(kconfiglib_dir, "Kconfig.sysbuild.modules"),
+                settings_file,
+            )
+
+            os.environ['HWM_SCHEME'] = 'v2'
+            os.environ["KCONFIG_BOARD_DIR"] = os.path.join(kconfiglib_dir, 'boards')
+            os.environ["KCONFIG_WARN_UNDEF"] = "n"
+
+            os.makedirs(os.path.join(kconfiglib_dir, 'boards'), exist_ok=True)
+
+            kconfig_file = os.path.join(kconfiglib_dir, 'boards', 'Kconfig')
+            kconfig_boards_file = os.path.join(kconfiglib_dir, 'boards', 'Kconfig.boards')
+
+            board_roots = get_module_setting_root('board', settings_file)
+            board_roots.insert(0, ZEPHYR_BASE)
+            soc_roots = get_module_setting_root('soc', settings_file)
+            soc_roots.insert(0, ZEPHYR_BASE)
+            root_args = argparse.Namespace(
+                **{
+                    'board_roots': board_roots,
+                    'soc_roots': soc_roots,
+                    'board': None,
+                    'board_dir': [],
+                }
+            )
+            v2_boards = list_boards.find_v2_boards(root_args).values()
+
+            with open(kconfig_boards_file, 'w') as fp:
+                fp.write('source "Kconfig.constants"\n')
+                for board in v2_boards:
+                    fp.write(
+                        'source "'
+                        + (board.directories[0] / ('Kconfig.' + board.name)).as_posix()
+                        + '"\n'
+                    )
+                    if len(board.directories) > 1:
+                        for board_dir in board.directories[1:]:
+                            fp.write(
+                                'osource "'
+                                + (board_dir / ('Kconfig.' + board.name)).as_posix()
+                                + '"\n'
+                            )
+
+            with open(kconfig_file, 'w') as fp:
+                fp.write('source "Kconfig.constants"\n')
+                for board in v2_boards:
+                    for board_dir in board.directories:
+                        fp.write('osource "' + (board_dir / 'Kconfig').as_posix() + '"\n')
+
+            kconfig_list = [
+                kconfiglib_dir + '/boards/Kconfig',
+                kconfiglib_dir + '/boards/Kconfig.boards',
+            ]
+
+            for kconfigfile in kconfig_list:
+                try:
+                    kconf = kconfiglib.Kconfig(filename=kconfigfile, warn=False)
+                except kconfiglib.KconfigError as e:
+                    self.failure(str(e))
+                    raise EndTest from e
+
+                board_defined_kconfigs = []
+                for node in kconf.node_iter():
+                    if not isinstance(node.item, kconfiglib.Symbol):
+                        continue
+
+                    if node.item.type != 0:
+                        board_defined_kconfigs.append(node.item.name)
+
+                for board in v2_boards:
+                    board_str = 'BOARD_' + re.sub(r"[^a-zA-Z0-9_]", "_", board.name).upper()
+
+                    if board_str in board_defined_kconfigs:
+                        for node in kconf.node_iter():
+                            if not isinstance(node.item, kconfiglib.Symbol):
+                                continue
+
+                            if node.item.name == board_str:
+                                self.fmtd_failure(
+                                    "error",
+                                    "BoardRedefiningBuildSystemKconfigs",
+                                    node.item.nodes[0].loc[0],
+                                    node.item.nodes[0].loc[1],
+                                    desc=f"""
+Found board redefining build system defined Kconfig symbol: CONFIG_{board_str}
+""",
+                                )
+                                break
+
+                    for qualifier in list_boards.board_v2_qualifiers(board):
+                        board_str = (
+                            'BOARD_' + re.sub(r"[^a-zA-Z0-9_]", "_", board.name + '/' + qualifier)
+                        ).upper()
+
+                        if board_str in board_defined_kconfigs:
+                            for node in kconf.node_iter():
+                                if not isinstance(node.item, kconfiglib.Symbol):
+                                    continue
+
+                                if node.item.name == board_str:
+                                    self.fmtd_failure(
+                                        "error",
+                                        "BoardRedefiningBuildSystemKconfigs",
+                                        node.item.nodes[0].loc[0],
+                                        node.item.nodes[0].loc[1],
+                                        desc=f"""
+Found board redefining build system defined Kconfig symbol: CONFIG_{board_str}
+""",
+                                    )
+                                    break
+
+        finally:
+            # Clean up the temporary directory
+            shutil.rmtree(kconfiglib_dir)
+
+    # This check is not ran globally in all Kconfig checks and must be explicity ran by tests
+    def check_defining_kconfigs_in_board_defconfig_files(self):
+        """
+        Checks for boards that define Kconfigs inside of the Kconfig.defconfig file
+        """
+        kconfiglib_dir = tempfile.mkdtemp(prefix="kconfiglib_")
+
+        # Put the Kconfiglib path first to make sure no local Kconfiglib version is
+        # used
+        kconfig_path = ZEPHYR_BASE / "scripts" / "kconfig"
+        if not kconfig_path.exists():
+            self.error(kconfig_path + " not found")
+
+        sys.path.insert(0, str(kconfig_path))
+        # Import globally so that e.g. kconfiglib.Symbol can be referenced in
+        # tests
+        global kconfiglib
+        import kconfiglib
+
+        # Look up Kconfig files relative to ZEPHYR_BASE
+        os.environ["srctree"] = str(ZEPHYR_BASE)  # noqa: SIM112
+
+        # Parse the entire Kconfig tree, to make sure we see all symbols
+        os.environ["SOC_DIR"] = "soc/"
+        os.environ["ARCH_DIR"] = "arch/"
+        os.environ["BOARD"] = "boards"
+        os.environ["ARCH"] = "*"
+        os.environ["KCONFIG_BINARY_DIR"] = kconfiglib_dir
+        os.environ['DEVICETREE_CONF'] = "dummy"
+        kconfig_env_file = os.path.join(kconfiglib_dir, "kconfig_module_dirs.env")
+        settings_file = os.path.join(kconfiglib_dir, "settings_file.txt")
+
+        try:
+            # For multi repo support
+            self.get_modules(
+                kconfig_env_file,
+                os.path.join(kconfiglib_dir, "Kconfig.modules"),
+                os.path.join(kconfiglib_dir, "Kconfig.sysbuild.modules"),
+                settings_file,
+            )
+
+            os.environ['HWM_SCHEME'] = 'v2'
+            os.environ["KCONFIG_BOARD_DIR"] = os.path.join(kconfiglib_dir, 'boards')
+            os.environ["KCONFIG_WARN_UNDEF"] = "n"
+
+            os.makedirs(os.path.join(kconfiglib_dir, 'boards'), exist_ok=True)
+
+            kconfig_file = os.path.join(kconfiglib_dir, 'boards', 'Kconfig.defconfig')
+
+            board_roots = get_module_setting_root('board', settings_file)
+            board_roots.insert(0, ZEPHYR_BASE)
+            soc_roots = get_module_setting_root('soc', settings_file)
+            soc_roots.insert(0, ZEPHYR_BASE)
+            root_args = argparse.Namespace(
+                **{
+                    'board_roots': board_roots,
+                    'soc_roots': soc_roots,
+                    'board': None,
+                    'board_dir': [],
+                }
+            )
+            v2_boards = list_boards.find_v2_boards(root_args).values()
+
+            with open(kconfig_file, 'w') as fp:
+                fp.write('source "Kconfig.constants"\n')
+
+                for board in v2_boards:
+                    for board_dir in board.directories:
+                        fp.write('osource "' + (board_dir / 'Kconfig.defconfig').as_posix() + '"\n')
+
+            try:
+                kconf = kconfiglib.Kconfig(filename=kconfig_file, warn=False)
+            except kconfiglib.KconfigError as e:
+                self.failure(str(e))
+                raise EndTest from e
+
+            reported_syms = set()
+            for node in kconf.node_iter():
+                if not isinstance(node.item, kconfiglib.Symbol):
+                    continue
+
+                if node.item.type != kconfiglib.UNKNOWN and node.item.name not in reported_syms:
+                    reported_syms.add(node.item.name)
+                    self.fmtd_failure(
+                        "error",
+                        "BoardDefiningKconfigInDefconfigFile",
+                        node.item.nodes[0].loc[0],
+                        node.item.nodes[0].loc[1],
+                        desc=f"""
+Found board defining a new Kconfig symbol in a Kconfig.defconfig file: CONFIG_{node.item.name}
+""",
+                    )
+
+        finally:
+            # Clean up the temporary directory
+            shutil.rmtree(kconfiglib_dir)
 
     def get_defined_syms(self, kconf):
         # Returns a set() with the names of all defined Kconfig symbols (with no
@@ -1864,6 +2114,86 @@ flagged.
 {undef_desc}""")
 
 
+class KconfigPrefixCheck(ComplianceTest):
+    """
+    Checks that the correct Kconfig prefix is used in the correct directories
+    """
+
+    name = "KconfigPrefix"
+    doc = zephyr_doc_detail_builder("/contribute/style/kconfig.html")
+    global_prefixes = tuple(
+        [
+            'HEAP_MEM_POOL_ADD_SIZE_',
+            'NET_L2_ETHERNET_MCAST_FILTER_ADD_COUNT_',
+            'ZVFS_EVENTFD_ADD_SIZE_',
+            'ZVFS_OPEN_ADD_SIZE_',
+        ]
+    )
+
+    def _process(
+        self, prefix: str, path: str, path_excludes: tuple = None, allowed_kconfigs: tuple = None
+    ):
+        # TODO: choice symbols are deliberately excluded as they can be extended
+        config_regex = re.compile('^config(\\s+([a-zA-Z0-9_-]+)|\\s*\\\\)\\s*$')
+        menuconfig_regex = re.compile('^menuconfig(\\s+([a-zA-Z0-9_-]+)|\\s*\\\\)\\s*$')
+
+        diff = git("diff", "-M", "-U0", "--no-color", COMMIT_RANGE)
+        for patch in unidiff.PatchSet.from_string(diff):
+            if patch.is_removed_file:
+                continue
+
+            if (
+                Path(patch.path).name.startswith("Kconfig")
+                and patch.path.startswith(path)
+                and 'defconfig' not in Path(patch.path).name
+                and (path_excludes is None or not patch.path.startswith(path_excludes))
+            ):
+                for hunk in patch:
+                    for line in hunk:
+                        if not line.is_added or line.target_line_no is None:
+                            continue
+
+                        trimmed_value = line.value.strip()
+                        kconfig_name = re.search(config_regex, trimmed_value)
+
+                        if kconfig_name is None:
+                            kconfig_name = re.search(menuconfig_regex, trimmed_value)
+
+                        if kconfig_name is None:
+                            continue
+
+                        kconfig_name = kconfig_name.group(2)
+
+                        if (
+                            kconfig_name.startswith(prefix)
+                            or kconfig_name.startswith(self.global_prefixes)
+                            or (allowed_kconfigs is not None and kconfig_name in allowed_kconfigs)
+                        ):
+                            continue
+
+                        self.fmtd_failure(
+                            "error",
+                            "KconfigPrefixCheck",
+                            patch.path,
+                            line.target_line_no,
+                            desc=f"""
+Kconfig file does not use correct prefix: {prefix} for Kconfig: {kconfig_name}
+""",
+                        )
+
+    def run(self):
+        self._process(path='drivers/sensor', prefix='SENSOR_', allowed_kconfigs=tuple(['SENSOR']))
+        self._process(path='samples', prefix='SAMPLE_')
+        self._process(path='tests', prefix='TEST_')
+        self._process(
+            path='boards',
+            path_excludes=tuple(['boards/shields', 'boards/Kconfig']),
+            prefix='BOARD_',
+        )
+        self._process(path='boards/shields', prefix='SHIELD_')
+        self._process(path='soc', prefix='SOC_', allowed_kconfigs=tuple(['SOC']))
+
+
 class KconfigBasicCheck(KconfigCheck):
     """
     Checks if we are introducing any new warnings/errors with Kconfig,
@@ -1930,6 +2260,11 @@ Probable causes of the undefined symbol warnings above:
   SoC instead, as those files are only loaded in the full Zephyr Kconfig tree.
 - The symbol name is misspelled, or the file defining it is not sourced."""
 
+    def run(self):
+        super().run()
+        self.check_redefined_board_kconfigs()
+        self.check_defining_kconfigs_in_board_defconfig_files()
+
 
 class SysbuildKconfigCheck(KconfigCheck):
     """
@@ -1988,7 +2323,7 @@ class Nits(ComplianceTest):
     """
 
     name = "Nits"
-    doc = zephyr_doc_detail_builder("/contribute/guidelines.html#coding-style")
+    doc = zephyr_doc_detail_builder("/contribute/style/index.html")
 
     def run(self):
         # Loop through added/modified files
@@ -2376,6 +2711,143 @@ class CMakeStyle(StyleCheckMixin, ComplianceTest):
             lambda file: file.endswith(".cmake") or Path(file).name == "CMakeLists.txt",
             extra_args=extra_args,
         )
+
+
+class CodingGuidelines(StyleCheckMixin, ComplianceTest):
+    """
+    Checks added/modified C files against the subset of the coding guidelines
+    that scripts/coding_guidelines/coding_guidelines.py can decide from the
+    syntax of a file. Issues on lines touched by the change are reported, as
+    are issues elsewhere in the file that the change introduced; issues that
+    were there before the change are not.
+    """
+
+    name = "CodingGuidelines"
+    doc = zephyr_doc_detail_builder("/contribute/coding_guidelines/index.html")
+
+    def run(self):
+        from importlib.util import find_spec
+
+        if any(find_spec(m) is None for m in ("tree_sitter", "tree_sitter_c")):
+            self.skip(
+                "coding_guidelines requires tree-sitter; install it with "
+                "'pip install tree-sitter tree-sitter-c'"
+            )
+
+        tool = ZEPHYR_BASE / "scripts" / "coding_guidelines" / "coding_guidelines.py"
+        renamed = self._renamed_from()
+        for file in get_files(filter="d"):
+            if file.endswith((".c", ".h")):
+                self._check_file(tool, file, renamed.get(file))
+
+    def _extra_args(self, path):
+        # The checker options for the file at 'path', as it is named in the tree.
+        return ()
+
+    # An issue on a line the change did not touch is still reported when the
+    # change made it, as deleting the default label of a switch leaves the issue
+    # on the unchanged 'switch' line, and not when the line had it before the
+    # change: unchanged lines are mapped back to their place in the file before
+    # the change and the issues there compared. A renamed file is compared with
+    # the file it was renamed from. An include guard is a property of the
+    # header, not of a line, and its issues are compared by message alone.
+    GUARD_RULE = "include-guard"
+
+    def _issues(self, tool, path, name, extra_args):
+        # The issues 'tool' reports on the file at 'path' as (line, col, rule,
+        # message) tuples. 'name' is the file name used in error messages.
+        result = subprocess.run(
+            [sys.executable, str(tool), *extra_args, str(path)],
+            cwd=GIT_TOP,
+            capture_output=True,
+            text=True,
+        )
+        if result.returncode not in (0, 1) or result.stderr.strip():
+            self.error(
+                f"{tool.name} failed on '{name}' (exit {result.returncode}):\n{result.stderr}"
+            )
+        issues = []
+        for line in result.stdout.splitlines():
+            m = self._ISSUE_RE.match(line)
+            if m:
+                issues.append((int(m[1]), int(m[2]), m[3], m[4]))
+        return issues
+
+    def _renamed_from(self):
+        # The files the change renamed, mapped to their path before the change.
+        renamed = {}
+        for line in git(
+            "diff", "-M", "--name-status", "--diff-filter=R", COMMIT_RANGE
+        ).splitlines():
+            fields = line.split("\t")
+            if len(fields) == 3:
+                renamed[fields[2]] = fields[1]
+        return renamed
+
+    def _diff_lines(self, file, source):
+        # The lines of 'file' the change touched, and a function mapping any
+        # other line to its number before the change. 'source' is the path of
+        # the file before the change if the change renamed it.
+        paths = (source, file) if source else (file,)
+        diff = git("diff", "-M", "-U0", "--no-color", COMMIT_RANGE, "--", *paths)
+        changed = set()
+        ends = []
+        if diff.strip():
+            for patch in unidiff.PatchSet.from_string(diff):
+                for hunk in patch:
+                    for line in hunk:
+                        if line.is_added and line.target_line_no is not None:
+                            changed.add(line.target_line_no)
+                    # A pure deletion can introduce an issue on the lines now
+                    # around the gap, as in StyleCheckMixin._changed_lines().
+                    if hunk.removed:
+                        changed.update((hunk.target_start, hunk.target_start + 1))
+                    # The last line of the hunk in the new file; for a pure
+                    # deletion, the line after which the lines were removed.
+                    end = hunk.target_start + max(hunk.target_length, 1) - 1
+                    ends.append((end, hunk.source_length - hunk.target_length))
+        return changed, lambda line: line + sum(delta for end, delta in ends if end < line)
+
+    def _check_file(self, tool, file, source=None):
+        changed, old_line = self._diff_lines(file, source)
+        if not changed and source is None:
+            # A renamed file is checked even when unchanged: its new name can
+            # make rules apply that did not before (a source file renamed to a
+            # header, a file moved out of the C library).
+            return
+        issues = self._issues(tool, Path(GIT_TOP) / file, file, self._extra_args(file))
+        if not issues:
+            return
+        before = collections.Counter()
+        base = COMMIT_RANGE.split("..")[0]
+        old_path = source or file
+        old = subprocess.run(
+            ("git", "show", f"{base}:{old_path}"), cwd=GIT_TOP, capture_output=True
+        )
+        if old.returncode == 0:
+            # Checked under its own path, so that its suffix and directory
+            # select the rules that applied to it.
+            with tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / old_path
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(old.stdout)
+                old_issues = self._issues(tool, path, old_path, self._extra_args(old_path))
+                for lineno, _, rule, message in old_issues:
+                    if rule == self.GUARD_RULE:
+                        before[(rule, message)] += 1
+                    else:
+                        before[(lineno, rule, message)] += 1
+        for lineno, col, rule, message in issues:
+            if rule == self.GUARD_RULE:
+                key = (rule, message)
+            elif lineno in changed:
+                key = None
+            else:
+                key = (old_line(lineno), rule, message)
+            if key is not None and before[key] > 0:
+                before[key] -= 1
+                continue
+            self.fmtd_failure("error", f"{self.name} ({rule})", file, lineno, col=col, desc=message)
 
 
 class BinaryFiles(ComplianceTest):
@@ -2817,7 +3289,8 @@ class PythonCompatCheck(ComplianceTest):
         ] + py_files
         try:
             result = subprocess.run(cmd, check=False, capture_output=True, cwd=GIT_TOP)
-        except Exception as ex:
+        except Exception as ex:  # noqa: BLE001
+            # blind-except + check=False!? FIXME
             self.error(f"Failed to run vermin: {ex}")
         output = result.stdout.decode("utf-8")
         failed = False
@@ -3148,6 +3621,81 @@ class DeviceAPICheck(ComplianceTest):
                         )
 
 
+class DevicetreeClassCheck(ComplianceTest):
+    """
+    Checks that the device classes that devicetree bindings declare with
+    the "class" key are device API classes, declared as "__subsystem struct
+    <class>_driver_api".
+    """
+
+    name = "DevicetreeClasses"
+    doc = zephyr_doc_detail_builder("/build/dts/bindings-syntax.html#class")
+
+    BINDINGS_DIR = "dts/bindings/"
+    TEST_BINDINGS_DIR = "dts/bindings/test/"
+
+    @staticmethod
+    def api_classes():
+        """
+        Returns the device API classes: the "__subsystem struct
+        <class>_driver_api" declarations that the build collects into its
+        list of device classes, in the headers of the repository and, for a
+        repository other than Zephyr, under include/ of Zephyr.
+        """
+        from glob import glob
+
+        sys.path.insert(0, os.fspath(ZEPHYR_BASE / "scripts" / "build"))
+        import parse_syscalls
+
+        found = git("grep", "-l", "__subsystem", "--", "*.h", cwd=GIT_TOP, ignore_non_zero=True)
+        headers = [GIT_TOP / fname for fname in found.splitlines()]
+        if not ZEPHYR_BASE.samefile(GIT_TOP):
+            headers += glob(f"{os.fspath(ZEPHYR_BASE / 'include')}/**/*.h", recursive=True)
+
+        structs = []
+        for fname in headers:
+            with open(fname, encoding="utf-8", errors="replace") as f:
+                parse_syscalls.tagged_struct_update(structs, "__subsystem", f.read())
+        suffix = "_driver_api"
+        return {name[: -len(suffix)] for name in structs if name.endswith(suffix)}
+
+    def run(self):
+        bindings = [
+            fname
+            for fname in get_files(filter="d")
+            if fname.endswith(".yaml")
+            and self.BINDINGS_DIR in fname
+            and self.TEST_BINDINGS_DIR not in fname
+        ]
+        if not bindings:
+            self.skip("no changes to devicetree bindings were made")
+
+        api_classes = self.api_classes()
+        for fname in bindings:
+            try:
+                with open(GIT_TOP / fname, encoding="utf-8") as f:
+                    binding = yaml.load(f, Loader=SafeLoader)
+            except yaml.YAMLError:
+                # Reported by the DevicetreeBindings check.
+                continue
+
+            # A binding declares classes for its nodes and, in its child
+            # bindings, for their child nodes.
+            while isinstance(binding, dict):
+                classes = binding.get("class") or []
+                for cls in [classes] if isinstance(classes, str) else classes:
+                    ident = str(cls).replace("-", "_")
+                    if ident not in api_classes:
+                        self.fmtd_failure(
+                            "error",
+                            "DevicetreeClasses",
+                            fname,
+                            desc=f"unknown device class '{cls}': no '__subsystem "
+                            f"struct {ident}_driver_api' declaration exists.",
+                        )
+                binding = binding.get("child-binding")
+
+
 def init_logs(cli_arg):
     # Initializes logging
 
@@ -3223,7 +3771,8 @@ def _run_test(testcase):
         # Let Ctrl-C (SIGINT) abort the whole run instead of being turned into
         # a failure for the current check.
         raise
-    except BaseException:
+    except BaseException:  # noqa: BLE001
+        # Even ruff >= 0.16 cannot understand: test.failure({traceback})
         test.failure(f"An exception occurred in {test.name}:\n{traceback.format_exc()}")
     return test
 

@@ -631,7 +631,7 @@ static int i3c_stm32_config_clk_wave(const struct device *dev)
 	clk_wave = ((uint32_t)sclh_i2c << 24) | ((uint32_t)scll_od << 16) |
 		   ((uint32_t)sclh_i3c << 8) | (scll_pp);
 
-	LOG_DBG("TimigReg0 = 0x%08x", clk_wave);
+	LOG_DBG("TimingReg0 = 0x%08x", clk_wave);
 
 	/* TIMINGR0 is read-only while the peripheral is enabled. */
 	i3c_enable_state = LL_I3C_IsEnabled(i3c);
@@ -830,7 +830,7 @@ static int i3c_stm32_configure(const struct device *dev, enum i3c_config_type ty
 	if (type == I3C_CONFIG_CONTROLLER) {
 		ret = i3c_stm32_config_clk_wave(dev);
 		if (ret != 0) {
-			LOG_ERR("TimigReg0 timing could not be calculated, err=%d", ret);
+			LOG_ERR("TimingReg0 timing could not be calculated, err=%d", ret);
 			return ret;
 		}
 	}
@@ -2635,7 +2635,7 @@ static DEVICE_API(i3c, i3c_stm32_driver_api) = {
 };
 
 #ifdef CONFIG_I3C_STM32_DMA
-#define STM32_I3C_DMA_CHANNEL_INIT(index, dir, dir_cap, src_dev, dest_dev)                         \
+#define STM32_I3C_DMA_CHANNEL_INIT(index, dir, src_dev, dest_dev)                                  \
 	.dma_dev = DEVICE_DT_GET(STM32_DT_INST_DMA_CTLR(index, dir)),                              \
 	.dma_channel = DT_INST_DMAS_CELL_BY_NAME(index, dir, channel),                             \
 	.dma_cfg = {                                                                               \
@@ -2664,14 +2664,14 @@ static DEVICE_API(i3c, i3c_stm32_driver_api) = {
 #endif
 
 #ifdef CONFIG_I3C_STM32_DMA
-#define STM32_I3C_DMA_CHANNEL(index, dir, DIR, src, dest)                                          \
+#define STM32_I3C_DMA_CHANNEL(index, dir, src, dest)                                               \
 	.dma_##dir = {                                                                             \
 		COND_CODE_1(DT_INST_DMAS_HAS_NAME(index, dir),                                     \
-			    (STM32_I3C_DMA_CHANNEL_INIT(index, dir, DIR, src, dest)),              \
+			    (STM32_I3C_DMA_CHANNEL_INIT(index, dir, src, dest)),                   \
 			    (NULL))                                                                \
 	},
 #else
-#define STM32_I3C_DMA_CHANNEL(index, dir, DIR, src, dest)
+#define STM32_I3C_DMA_CHANNEL(index, dir, src, dest)
 #endif
 
 #ifdef CONFIG_I3C_STM32_COMBINED_INTERRUPT
@@ -2748,10 +2748,10 @@ static DEVICE_API(i3c, i3c_stm32_driver_api) = {
 		.drv_data.ctrl_config.scl_od_min.low_ns = DT_INST_PROP(index, od_tlow_min_ns),     \
 		.drv_data.ctrl_config.scl_pp_min.high_ns = DT_INST_PROP(index, pp_thigh_min_ns),   \
 		.drv_data.ctrl_config.tcas_ps = DT_INST_PROP(index, tcas_ps),                      \
-		STM32_I3C_DMA_CHANNEL(index, rx, RX, PERIPHERAL, MEMORY)                           \
-		STM32_I3C_DMA_CHANNEL(index, tx, TX, MEMORY, PERIPHERAL)                           \
-		STM32_I3C_DMA_CHANNEL(index, tc, TC, MEMORY, PERIPHERAL)                           \
-		STM32_I3C_DMA_CHANNEL(index, rs, RS, PERIPHERAL, MEMORY)};                         \
+		STM32_I3C_DMA_CHANNEL(index, rx, PERIPHERAL, MEMORY)                               \
+		STM32_I3C_DMA_CHANNEL(index, tx, MEMORY, PERIPHERAL)                               \
+		STM32_I3C_DMA_CHANNEL(index, tc, MEMORY, PERIPHERAL)                               \
+		STM32_I3C_DMA_CHANNEL(index, rs, PERIPHERAL, MEMORY)};	                           \
                                                                                                    \
 	PM_DEVICE_DT_INST_DEFINE(index, i3c_stm32_pm_action);                                      \
                                                                                                    \

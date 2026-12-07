@@ -62,6 +62,9 @@ LOG_MODULE_REGISTER(adc_stm32);
 #define STM32_ADC_DECIMAL_NB_TO_CHANNEL	LL_ADC_DECIMAL_NB_TO_CHANNEL
 #define STM32_ADC_COMMON_INSTANCE	ADC_COMMON_INSTANCE
 #define STM32_IN_ADC_SINGLE_ENDED	LL_ADC_IN_SINGLE_ENDED
+#if defined(LL_ADC_IN_DIFFERENTIAL)
+#define STM32_IN_ADC_DIFFERENTIAL_ENDED	LL_ADC_IN_DIFFERENTIAL
+#endif /* LL_ADC_IN_DIFFERENTIAL */
 #define STM32_ADC_OVS_REG_CONTINUED	LL_ADC_OVS_REG_CONTINUED
 #else /* CONFIG_STM32_HAL2 */
 #define STM32_ADC_DECIMAL_NB_TO_CHANNEL	__LL_ADC_DECIMAL_NB_TO_CHANNEL
@@ -69,6 +72,9 @@ LOG_MODULE_REGISTER(adc_stm32);
 #if defined(LL_ADC_SINGLE_ENDED)
 #define STM32_IN_ADC_SINGLE_ENDED	LL_ADC_SINGLE_ENDED
 #endif /* LL_ADC_SINGLE_ENDED */
+#if defined(LL_ADC_DIFFERENTIAL_ENDED)
+#define STM32_IN_ADC_DIFFERENTIAL_ENDED	LL_ADC_DIFFERENTIAL_ENDED
+#endif /* LL_ADC_DIFFERENTIAL_ENDED */
 #if defined(LL_ADC_OVS_GRP_REGULAR_CONTINUED)
 #define STM32_ADC_OVS_REG_CONTINUED	LL_ADC_OVS_GRP_REGULAR_CONTINUED
 #endif /* LL_ADC_OVS_GRP_REGULAR_CONTINUED */
@@ -291,8 +297,6 @@ struct stream {
 	struct dma_config dma_cfg;
 	struct dma_block_config dma_blk_cfg;
 	uint8_t priority;
-	bool src_addr_increment;
-	bool dst_addr_increment;
 };
 #endif /* CONFIG_ADC_STM32_DMA */
 
@@ -784,11 +788,13 @@ static void adc_stm32_calibration_start(const struct device *dev, __maybe_unused
 	__maybe_unused uint32_t calib_type;
 
 #if defined(STM32_IN_ADC_SINGLE_ENDED)
-#if defined(LL_ADC_DIFFERENTIAL_ENDED)
-	calib_type = single_ended ? STM32_IN_ADC_SINGLE_ENDED : LL_ADC_DIFFERENTIAL_ENDED;
-#else /* LL_ADC_DIFFERENTIAL_ENDED */
+#if defined(STM32_IN_ADC_DIFFERENTIAL_ENDED)
+	calib_type = single_ended
+		? STM32_IN_ADC_SINGLE_ENDED
+		: STM32_IN_ADC_DIFFERENTIAL_ENDED;
+#else /* STM32_IN_ADC_DIFFERENTIAL_ENDED */
 	calib_type = STM32_IN_ADC_SINGLE_ENDED;
-#endif /* LL_ADC_DIFFERENTIAL_ENDED */
+#endif /* STM32_IN_ADC_DIFFERENTIAL_ENDED */
 #endif /* STM32_IN_ADC_SINGLE_ENDED */
 
 #if defined(CONFIG_SOC_SERIES_STM32C5X) || \
@@ -798,7 +804,8 @@ static void adc_stm32_calibration_start(const struct device *dev, __maybe_unused
 	defined(CONFIG_SOC_SERIES_STM32H5X) || \
 	defined(CONFIG_SOC_SERIES_STM32H7RSX) || \
 	defined(CONFIG_SOC_SERIES_STM32WBX) || \
-	defined(CONFIG_SOC_SERIES_STM32G4X)
+	defined(CONFIG_SOC_SERIES_STM32G4X) || \
+	defined(CONFIG_SOC_SERIES_STM32G5X)
 	LL_ADC_StartCalibration(adc, calib_type);
 #elif defined(CONFIG_SOC_SERIES_STM32C0X) || \
 	defined(CONFIG_SOC_SERIES_STM32F0X) || \
@@ -2013,7 +2020,9 @@ static int adc_stm32_sampling_time_setup(const struct device *dev, uint8_t id,
 #if ADC_STM32_DT_ANY_INST_HAS_DIFFERENTIAL_SUPPORT
 static int set_channel_differential_mode(ADC_TypeDef *adc, uint8_t channel_id, bool differential)
 {
-	const uint32_t mode = differential ? LL_ADC_DIFFERENTIAL_ENDED : STM32_IN_ADC_SINGLE_ENDED;
+	const uint32_t mode = differential
+		? STM32_IN_ADC_DIFFERENTIAL_ENDED
+		: STM32_IN_ADC_SINGLE_ENDED;
 	const uint32_t channel = STM32_ADC_DECIMAL_NB_TO_CHANNEL(channel_id);
 	uint32_t current_mode = LL_ADC_GetChannelSingleDiff(adc, channel);
 	int err;
@@ -2022,7 +2031,7 @@ static int set_channel_differential_mode(ADC_TypeDef *adc, uint8_t channel_id, b
 	 * disable / re-enable cycle can take some time, so avoid doing this if the channel is
 	 * already set to the correct mode.
 	 */
-	if ((current_mode != 0U && mode == LL_ADC_DIFFERENTIAL_ENDED) ||
+	if ((current_mode != 0U && mode == STM32_IN_ADC_DIFFERENTIAL_ENDED) ||
 	    (current_mode == 0U && mode == STM32_IN_ADC_SINGLE_ENDED)) {
 		return 0;
 	}
@@ -2323,10 +2332,6 @@ static int adc_stm32_set_clock(const struct adc_stm32_clk_cfg *clk_cfg)
 {
 	const struct device *const clk = DEVICE_DT_GET(STM32_CLOCK_CONTROL_NODE);
 
-	if (clock_control_on(clk, (clock_control_subsys_t)&clk_cfg->pclken) != 0) {
-		return -EIO;
-	}
-
 	/* Enable ADC clock source if applicable */
 	if (clk_cfg->has_pclken_ker &&
 	    clock_control_configure(clk, (clock_control_subsys_t)&clk_cfg->pclken_ker, NULL) != 0) {
@@ -2336,6 +2341,10 @@ static int adc_stm32_set_clock(const struct adc_stm32_clk_cfg *clk_cfg)
 	/* Configure ADC prescaler (at RCC level) if applicable */
 	if (clk_cfg->has_pclken_pre &&
 	    clock_control_configure(clk, (clock_control_subsys_t)&clk_cfg->pclken_pre, NULL) != 0) {
+		return -EIO;
+	}
+
+	if (clock_control_on(clk, (clock_control_subsys_t)&clk_cfg->pclken) != 0) {
 		return -EIO;
 	}
 
@@ -2760,10 +2769,6 @@ static int adc_stm32_get_decoder(const struct device *dev, const struct adc_deco
 			.dma_callback = dma_callback,					\
 			.block_count = 2,						\
 		},									\
-		.src_addr_increment = STM32_DMA_CONFIG_##src_dev##_ADDR_INC(		\
-			STM32_DT_DMA_CHANNEL_CONFIG_BY_IDX(node_id, 0)),		\
-		.dst_addr_increment = STM32_DMA_CONFIG_##dest_dev##_ADDR_INC(		\
-			STM32_DT_DMA_CHANNEL_CONFIG_BY_IDX(node_id, 0)),		\
 	}
 
 #else /* CONFIG_ADC_STM32_DMA */

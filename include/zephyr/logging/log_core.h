@@ -397,9 +397,8 @@ static inline char z_log_minimal_level_to_char(int level)
 	TOOLCHAIN_DISABLE_CLANG_WARNING(TOOLCHAIN_WARNING_USED_BUT_MARKED_UNUSED)                  \
 	do {                                                                                       \
 		Z_LOG_LEVEL_ALL_CHECK_BREAK(_level, _inst, _source)                                \
-		const char *_str = GET_ARG_N(1, __VA_ARGS__);                                      \
 		if (IS_ENABLED(CONFIG_LOG_MODE_MINIMAL)) {                                         \
-			Z_LOG_TO_PRINTK(_level, "%s", _str);                                       \
+			Z_LOG_TO_PRINTK(_level, "%s", GET_ARG_N(1, __VA_ARGS__));                  \
 			z_log_minimal_hexdump_print((_level), (const char *)(_data), (_len));      \
 			break;                                                                     \
 		}                                                                                  \
@@ -557,6 +556,60 @@ static inline uint32_t log_dynamic_source_id(const struct log_source_dynamic_dat
 	return ((const uint8_t *)data - (const uint8_t *)TYPE_SECTION_START(log_dynamic))/
 			sizeof(struct log_source_dynamic_data);
 }
+
+/** @brief Get pointer to the dynamic source data based on the source ID.
+ *
+ * @param source_id Source ID.
+ *
+ * @return Pointer to the dynamic source data.
+ */
+static inline struct log_source_dynamic_data *log_dynamic_source(uint32_t source_id)
+{
+	uint32_t section_count;
+
+	TYPE_SECTION_COUNT(struct log_source_dynamic_data, log_dynamic, &section_count);
+	__ASSERT_NO_MSG(source_id < section_count);
+
+	struct log_source_dynamic_data *dst;
+
+	TYPE_SECTION_GET(struct log_source_dynamic_data, log_dynamic, source_id, &dst);
+
+	return dst;
+}
+
+/** @brief Get pointer to the constant source data based on the source ID.
+ *
+ * @param source_id Source ID.
+ *
+ * @return Pointer to the constant source data.
+ */
+static inline const struct log_source_const_data *log_const_source(uint32_t source_id)
+{
+	uint32_t section_count;
+
+	TYPE_SECTION_COUNT(struct log_source_const_data, log_const, &section_count);
+	__ASSERT_NO_MSG(source_id < section_count);
+
+	const struct log_source_const_data *dst;
+
+	TYPE_SECTION_GET(struct log_source_const_data, log_const, source_id, &dst);
+
+	return dst;
+}
+
+/** @brief Get pointer to the source data based on the source ID.
+ *
+ * @param source_id Source ID.
+ *
+ * @return Pointer to the source data.
+ */
+static inline const void *log_source_ptr(uint32_t source_id)
+{
+	return IS_ENABLED(CONFIG_LOG_RUNTIME_FILTERING) ?
+		(const void *)log_dynamic_source(source_id) :
+		(const void *)log_const_source(source_id);
+}
+
 
 /** @brief Get index of the log source based on the address of the associated data.
  *

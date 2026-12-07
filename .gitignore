@@ -96,9 +96,11 @@ BoardYml.txt
 Checkpatch.txt
 ClangFormat.txt
 CMakeStyle.txt
+CodingGuidelines.txt
 DeviceAPI.txt
 DeviceMmioCheck.txt
 DevicetreeBindings.txt
+DevicetreeClasses.txt
 DevicetreeLinting.txt
 GitDiffCheck.txt
 Gitlint.txt
@@ -108,6 +110,7 @@ KconfigBasic.txt
 KconfigBasicNoModules.txt
 KconfigFormat.txt
 KconfigHWMv2.txt
+KconfigPrefix.txt
 KeepSorted.txt
 LicenseAndCopyrightCheck.txt
 MaintainersFormat.txt

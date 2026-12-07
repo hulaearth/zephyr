@@ -21,11 +21,18 @@
  * frame pushed for the stack-limit exception itself lands in this area
  * below it, so the thread keeps all of the stack size it asked for.
  */
+#ifdef CONFIG_DEBUG_COREDUMP
+/* Coredump adds r16-r27 to the event frame. */
+#define ARCH_KERNEL_STACK_RESERVED 192
+#define ARCH_THREAD_STACK_RESERVED 192
+#else
 #define ARCH_KERNEL_STACK_RESERVED 128
 #define ARCH_THREAD_STACK_RESERVED 128
 #endif
+#endif
 
 #ifndef _ASMLANGUAGE
+#include <stdbool.h>
 #include <zephyr/types.h>
 #include <zephyr/arch/arch_interface.h>
 #include <hexagon_vm.h>
@@ -87,6 +94,23 @@ typedef struct _callee_saved _callee_saved_t;
 #define HEXAGON_THREAD_FLAG_STACK_PROT 0x04
 
 /**
+ * @brief HVX registers of a thread that lost its hardware context.
+ *
+ * Vector aligned so save and restore can use aligned vmem.
+ */
+struct _hvx_context {
+	/** V0-V31 */
+	uint8_t v[32][128];
+	/** Q0-Q3, Q<n> in bit n of each byte */
+	uint8_t q[128];
+} __aligned(128);
+
+#ifdef CONFIG_HEXAGON_HVX
+/* struct k_thread inherits the alignment of saved_hvx_context */
+#define ARCH_DYNAMIC_OBJ_K_THREAD_ALIGNMENT 128
+#endif
+
+/**
  * @brief Architecture-specific thread data.
  */
 struct _thread_arch {
@@ -107,6 +131,14 @@ struct _thread_arch {
 	/* FRAMELIMIT while this thread runs in user mode */
 	uint32_t user_framelimit;
 #endif
+#endif
+
+#ifdef CONFIG_HEXAGON_HVX
+	struct _hvx_context saved_hvx_context;
+	/* saved_hvx_context holds the registers to restore on next use */
+	bool hvx_saved;
+	/* HVX context (SSR.XA) this thread owns, -1 if none */
+	int8_t hvx_ctx;
 #endif
 
 #ifdef CONFIG_USERSPACE

@@ -877,6 +877,9 @@ static int flash_flexspi_nor_quad_enable(struct flash_flexspi_nor_data *data,
 		flexspi_lut[SCRATCH_CMD][0] = FLEXSPI_LUT_SEQ(
 				kFLEXSPI_Command_SDR, kFLEXSPI_1PAD, SPI_NOR_CMD_RDSR2,
 				kFLEXSPI_Command_READ_SDR, kFLEXSPI_1PAD, 0x1);
+		flexspi_lut[SCRATCH_CMD][1] = FLEXSPI_LUT_SEQ(
+				kFLEXSPI_Command_STOP, kFLEXSPI_1PAD, 0x0,
+				kFLEXSPI_Command_STOP, kFLEXSPI_1PAD, 0x0);
 		flexspi_lut[SCRATCH_CMD2][0] = FLEXSPI_LUT_SEQ(
 				kFLEXSPI_Command_SDR, kFLEXSPI_1PAD, SPI_NOR_CMD_WRSR2,
 				kFLEXSPI_Command_WRITE_SDR, kFLEXSPI_1PAD, 0x1);
@@ -925,6 +928,12 @@ static int flash_flexspi_nor_quad_enable(struct flash_flexspi_nor_data *data,
 		/* Combine both bytes: SR2 in upper byte, SR1 in lower byte */
 		buffer = ((buffer & 0xFF) << 8) | tmp_save;
 	}
+
+	if ((buffer & bit) != 0U) {
+		/* QE is already set, avoid a redundant non-volatile status write */
+		return 0;
+	}
+
 	/* Enable write */
 	ret = flash_flexspi_nor_write_enable(data);
 	if (ret < 0) {
@@ -1733,9 +1742,12 @@ static int flash_flexspi_nor_check_jedec(struct flash_flexspi_nor_data *data,
 		flexspi_lut[READ_STATUS_REG][0] = FLEXSPI_LUT_SEQ(
 				kFLEXSPI_Command_SDR, kFLEXSPI_1PAD, SPI_NOR_CMD_RDSR,
 				kFLEXSPI_Command_READ_SDR, kFLEXSPI_1PAD, 0x01);
-		/* Device uses bit 1 of status reg 2 for QE */
+		/*
+		 * Device uses bit 1 of status reg 2 for QE. Write it alone with
+		 * 31h so that status reg 1 (block protect bits) is not rewritten.
+		 */
 		return flash_flexspi_nor_quad_enable(data, flexspi_lut,
-						     JESD216_DW15_QER_VAL_S2B1v5);
+						     JESD216_DW15_QER_VAL_S2B1v6);
 	case 0x3A25C2:
 		/* MX25U51245G flash, use 4 byte read/write */
 		flexspi_lut[READ][0] = FLEXSPI_LUT_SEQ(
@@ -1912,6 +1924,47 @@ static int flash_flexspi_nor_check_jedec(struct flash_flexspi_nor_data *data,
 						       kFLEXSPI_Command_STOP, kFLEXSPI_1PAD, 0x00);
 		data->legacy_poll = true;
 		return 0;
+
+	case 0x1A20C2:
+		/*
+		 * MX25L51245G - Macronix 512Mbit (64MB) QSPI NOR.
+		 * Use the dedicated 4-byte address commands instead of
+		 * entering 4-byte mode (0xB7): until the final LUT is
+		 * installed, XIP still reads with the probe's 3-byte READ.
+		 */
+		flexspi_lut[READ][0] =
+			FLEXSPI_LUT_SEQ(kFLEXSPI_Command_SDR, kFLEXSPI_1PAD, SPI_NOR_CMD_4READ_4B,
+					kFLEXSPI_Command_RADDR_SDR, kFLEXSPI_4PAD, 32);
+		/*
+		 * 2 mode clocks and 4 dummy cycles (DC = 00, the default).
+		 * Mode byte 0x00 does not toggle P[7:4] against P[3:0], so the
+		 * flash stays out of performance enhance mode.
+		 */
+		flexspi_lut[READ][1] =
+			FLEXSPI_LUT_SEQ(kFLEXSPI_Command_MODE8_SDR, kFLEXSPI_4PAD, 0x00,
+					kFLEXSPI_Command_DUMMY_SDR, kFLEXSPI_4PAD, 4);
+		flexspi_lut[READ][2] =
+			FLEXSPI_LUT_SEQ(kFLEXSPI_Command_READ_SDR, kFLEXSPI_4PAD, 0x04,
+					kFLEXSPI_Command_STOP, kFLEXSPI_1PAD, 0x0);
+		flexspi_lut[PAGE_PROGRAM][0] =
+			FLEXSPI_LUT_SEQ(kFLEXSPI_Command_SDR, kFLEXSPI_1PAD, SPI_NOR_CMD_PP_4B,
+					kFLEXSPI_Command_RADDR_SDR, kFLEXSPI_1PAD, 32);
+		flexspi_lut[PAGE_PROGRAM][1] =
+			FLEXSPI_LUT_SEQ(kFLEXSPI_Command_WRITE_SDR, kFLEXSPI_1PAD, 0x4,
+					kFLEXSPI_Command_STOP, kFLEXSPI_1PAD, 0x0);
+		flexspi_lut[ERASE_SECTOR][0] =
+			FLEXSPI_LUT_SEQ(kFLEXSPI_Command_SDR, kFLEXSPI_1PAD, SPI_NOR_CMD_SE_4B,
+					kFLEXSPI_Command_RADDR_SDR, kFLEXSPI_1PAD, 32);
+		flexspi_lut[ERASE_BLOCK][0] =
+			FLEXSPI_LUT_SEQ(kFLEXSPI_Command_SDR, kFLEXSPI_1PAD, SPI_NOR_CMD_BE_4B,
+					kFLEXSPI_Command_RADDR_SDR, kFLEXSPI_1PAD, 32);
+		/* Read instruction used for polling is 0x05 */
+		data->legacy_poll = true;
+		flexspi_lut[READ_STATUS_REG][0] =
+			FLEXSPI_LUT_SEQ(kFLEXSPI_Command_SDR, kFLEXSPI_1PAD, SPI_NOR_CMD_RDSR,
+					kFLEXSPI_Command_READ_SDR, kFLEXSPI_1PAD, 0x01);
+		/* Device uses bit 6 of status reg 1 for QE */
+		return flash_flexspi_nor_quad_enable(data, flexspi_lut, JESD216_DW15_QER_VAL_S1B6);
 
 	default:
 		return -ENOTSUP;

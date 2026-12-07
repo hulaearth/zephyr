@@ -45,6 +45,10 @@
 #include <esp32p4/rom/ets_sys.h>
 #include <esp32p4/rom/gpio.h>
 #include <zephyr/dt-bindings/clock/esp32p4_clock.h>
+#elif defined(CONFIG_SOC_SERIES_ESP32S31)
+#include <esp32s31/rom/ets_sys.h>
+#include <esp32s31/rom/gpio.h>
+#include <zephyr/dt-bindings/clock/esp32s31_clock.h>
 #endif
 #ifdef CONFIG_UART_ASYNC_API
 #include <zephyr/drivers/dma.h>
@@ -91,7 +95,8 @@
 #include <zephyr/sys/util.h>
 #include <esp_attr.h>
 
-#if CONFIG_ESP32_PM_POWER_DOWN_PERIPHERAL_IN_LIGHT_SLEEP && SOC_UART_SUPPORT_SLEEP_RETENTION
+#if CONFIG_SOC_FAMILY_ESPRESSIF_PM_POWER_DOWN_PERIPHERAL_IN_LIGHT_SLEEP &&                         \
+	SOC_UART_SUPPORT_SLEEP_RETENTION
 #define UART_SLEEP_RETENTION_ENABLED 1
 #else
 #define UART_SLEEP_RETENTION_ENABLED 0
@@ -120,6 +125,9 @@ struct uart_esp32_config {
 	int irq_flags;
 	bool tx_invert;
 	bool rx_invert;
+	uint8_t rx_fifo_thresh;
+	uint8_t tx_fifo_thresh;
+	uint8_t rx_timeout;
 #if CONFIG_UART_ASYNC_API
 	const struct device *dma_dev;
 	uint8_t tx_dma_channel;
@@ -146,6 +154,7 @@ struct uart_esp32_async_data {
 	uint32_t rx_generation;
 	uint32_t rx_stop_delay_us;
 	bool rx_stopping;
+	bool tx_dma_configured;
 	uart_callback_t cb;
 	void *user_data;
 };
@@ -184,8 +193,6 @@ struct uart_esp32_data {
 #endif
 
 #define UART_FIFO_LIMIT	    (UART_LL_FIFO_DEF_LEN)
-#define UART_TX_FIFO_THRESH (CONFIG_UART_ESP32_TX_FIFO_THRESH)
-#define UART_RX_FIFO_THRESH (CONFIG_UART_ESP32_RX_FIFO_THRESH)
 #define UART_MAX_FRAME_BITS (12U)
 /* RX idle time that ends a UHCI packet, in bit times (hardware reset value) */
 #define UART_RX_IDLE_THRESH (256U)
@@ -195,10 +202,10 @@ struct uart_esp32_data {
  * uses, so take the widest line in this build.
  */
 #if defined(CONFIG_DCACHE)
-#if defined(CONFIG_ESP32_CACHE_L2_LINE_SIZE)
-#define UART_ESP32_SOC_CACHE_LINE CONFIG_ESP32_CACHE_L2_LINE_SIZE
-#elif defined(CONFIG_ESP32S3_DATA_CACHE_LINE_SIZE)
-#define UART_ESP32_SOC_CACHE_LINE CONFIG_ESP32S3_DATA_CACHE_LINE_SIZE
+#if defined(CONFIG_SOC_ESP32P4_CACHE_L2_LINE_SIZE)
+#define UART_ESP32_SOC_CACHE_LINE CONFIG_SOC_ESP32P4_CACHE_L2_LINE_SIZE
+#elif defined(CONFIG_SOC_ESP32S3_DATA_CACHE_LINE_SIZE)
+#define UART_ESP32_SOC_CACHE_LINE CONFIG_SOC_ESP32S3_DATA_CACHE_LINE_SIZE
 #else
 #define UART_ESP32_SOC_CACHE_LINE 0
 #endif
@@ -490,8 +497,8 @@ static int uart_esp32_configure(const struct device *dev, const struct uart_conf
 	}
 #endif
 
-	uart_hal_set_rxfifo_full_thr(&data->hal, UART_RX_FIFO_THRESH);
-	uart_hal_set_txfifo_empty_thr(&data->hal, UART_TX_FIFO_THRESH);
+	uart_hal_set_rxfifo_full_thr(&data->hal, config->rx_fifo_thresh);
+	uart_hal_set_txfifo_empty_thr(&data->hal, config->tx_fifo_thresh);
 	uart_hal_rxfifo_rst(&data->hal);
 	uart_hal_txfifo_rst(&data->hal);
 
@@ -558,7 +565,8 @@ static int uart_esp32_configure(const struct device *dev, const struct uart_conf
 
 	uart_hal_set_baudrate(&data->hal, cfg->baudrate, sclk_freq);
 
-	uart_hal_set_rx_timeout(&data->hal, 0x16);
+	uart_hal_set_rx_timeout(
+		&data->hal, MIN(config->rx_timeout, uart_hal_get_max_rx_timeout_thrd(&data->hal)));
 
 	if (config->tx_invert) {
 		inv_mask |= UART_SIGNAL_TXD_INV;
@@ -915,130 +923,138 @@ static size_t uart_esp32_async_rx_position(const struct device *dev)
 	return position <= data->async.rx_len ? position : data->async.rx_len;
 }
 
+static int uart_esp32_async_rx_reload(const struct device *dev, uint8_t *buf, size_t len)
+{
+	const struct uart_esp32_config *config = dev->config;
+	struct uart_esp32_data *data = dev->data;
+	int err;
+
+	uhci_ll_rx_set_packet_threshold(data->uhci_dev, len);
+	err = dma_reload(config->dma_dev, config->rx_dma_channel, 0, (uint32_t)buf, len);
+	if (err == 0) {
+		err = dma_start(config->dma_dev, config->rx_dma_channel);
+	}
+	if (err != 0) {
+		LOG_ERR("Failed to rearm Rx DMA (%d)", err);
+		data->async.rx_stopping = true;
+		k_work_reschedule(&data->async.rx_stop_work, K_NO_WAIT);
+	}
+
+	return err;
+}
+
+static void uart_esp32_async_rx_start_next(const struct device *dev)
+{
+	struct uart_esp32_data *data = dev->data;
+
+	data->async.rx_buf = data->async.rx_next_buf;
+	data->async.rx_len = data->async.rx_next_len;
+	data->async.rx_generation++;
+	if (uart_esp32_async_rx_reload(dev, data->async.rx_buf, data->async.rx_len) != 0) {
+		/* Stop work releases the queued buffer without reporting any data. */
+		data->async.rx_buf = NULL;
+		return;
+	}
+
+	data->async.rx_next_buf = NULL;
+	data->async.rx_next_len = 0U;
+	uart_esp32_async_timer_start(&data->async.rx_timeout_work, data->async.rx_timeout);
+}
+
 static void IRAM_ATTR uart_esp32_dma_rx_done(const struct device *dma_dev, void *user_data,
 					     uint32_t channel, int status)
 {
 	const struct device *uart_dev = user_data;
-	const struct uart_esp32_config *config = uart_dev->config;
 	struct uart_esp32_data *data = uart_dev->data;
 	struct uart_event evt = {0};
-	size_t rx_bytes;
+	uint8_t *done_buf;
+	size_t done_offset;
+	size_t done_counter;
 	uint32_t generation;
 	unsigned int key = irq_lock();
 
-	if (status == DMA_STATUS_BLOCK) {
-		irq_unlock(key);
-		return;
+	if (status == DMA_STATUS_BLOCK || data->async.rx_buf == NULL || data->async.rx_len == 0U) {
+		goto unlock;
 	}
 
-	if (data->async.rx_buf == NULL || data->async.rx_len == 0U) {
-		irq_unlock(key);
-		return;
-	}
-
-	/*
-	 * Read the absolute number of bytes received into the armed buffer from
-	 * the successful-EOF descriptor. It is not the descriptor length alone:
-	 * a large buffer is split across several descriptors, and the
-	 * idle-timeout path may already have reported a prefix.
-	 */
-	rx_bytes = uart_esp32_async_rx_position(uart_dev);
-	generation = data->async.rx_generation;
-
-	data->async.rx_counter = rx_bytes;
-
+	k_work_cancel_delayable(&data->async.rx_timeout_work);
+	data->async.rx_counter = uart_esp32_async_rx_position(uart_dev);
 	if (data->async.rx_stopping) {
-		irq_unlock(key);
-		return;
+		goto unlock;
 	}
 
-	/*
-	 * If the buffer is not full and no timeout is configured, reload DMA to
-	 * continue receiving into the same buffer. The timeout callback will
-	 * handle notifications for partial data.
-	 */
 	if (data->async.rx_counter < data->async.rx_len &&
 	    data->async.rx_timeout == SYS_FOREVER_US) {
-		dma_reload(config->dma_dev, config->rx_dma_channel, 0,
-			   (uint32_t)data->async.rx_buf + data->async.rx_counter,
-			   data->async.rx_len - data->async.rx_counter);
-		dma_start(config->dma_dev, config->rx_dma_channel);
-		uhci_ll_rx_set_packet_threshold(data->uhci_dev,
-						data->async.rx_len - data->async.rx_counter);
-		irq_unlock(key);
-		return;
+		uart_esp32_async_rx_reload(uart_dev, data->async.rx_buf + data->async.rx_counter,
+					  data->async.rx_len - data->async.rx_counter);
+		goto unlock;
 	}
 
-	/* Notify RX_RDY for the bytes not yet reported by the timeout path */
-	if (data->async.rx_offset < data->async.rx_counter) {
-		size_t length = data->async.rx_counter - data->async.rx_offset;
+	done_buf = data->async.rx_buf;
+	done_offset = data->async.rx_offset;
+	done_counter = data->async.rx_counter;
 
+	/* Keep rx_len nonzero while callbacks can still supply a successor. */
+	data->async.rx_buf = NULL;
+	data->async.rx_offset = 0U;
+	data->async.rx_counter = 0U;
+	if (data->async.rx_next_buf != NULL) {
+		uart_esp32_async_rx_start_next(uart_dev);
+	}
+	generation = data->async.rx_generation;
+
+	if (done_offset < done_counter) {
 		evt.type = UART_RX_RDY;
-		evt.data.rx.buf = data->async.rx_buf;
-		evt.data.rx.len = length;
-		evt.data.rx.offset = data->async.rx_offset;
-		data->async.rx_offset = data->async.rx_counter;
+		evt.data.rx.buf = done_buf;
+		evt.data.rx.len = done_counter - done_offset;
+		evt.data.rx.offset = done_offset;
 		if (data->async.cb) {
 			data->async.cb(uart_dev, &evt, data->async.user_data);
 		}
-		if (data->async.rx_generation != generation) {
-			irq_unlock(key);
-			return;
+	}
+
+	evt.type = UART_RX_BUF_RELEASED;
+	evt.data.rx_buf.buf = done_buf;
+	if (data->async.cb) {
+		data->async.cb(uart_dev, &evt, data->async.user_data);
+	}
+	if (data->async.rx_generation != generation || data->async.rx_stopping) {
+		goto unlock;
+	}
+
+	if (data->async.rx_buf == NULL) {
+		if (data->async.rx_next_buf == NULL && data->async.cb != NULL) {
+			evt.type = UART_RX_BUF_REQUEST;
+			data->async.cb(uart_dev, &evt, data->async.user_data);
+			if (data->async.rx_generation != generation || data->async.rx_stopping) {
+				goto unlock;
+			}
+		}
+		if (data->async.rx_next_buf != NULL) {
+			uart_esp32_async_rx_start_next(uart_dev);
 		}
 	}
 
-	data->async.rx_offset = 0;
-	data->async.rx_counter = 0;
-
-	/* Release current buffer */
-	evt.type = UART_RX_BUF_RELEASED;
-	evt.data.rx_buf.buf = data->async.rx_buf;
-	if (data->async.cb) {
-		data->async.cb(uart_dev, &evt, data->async.user_data);
-	}
-	if (data->async.rx_generation != generation) {
-		irq_unlock(key);
-		return;
-	}
-
-	/* Load next buffer and request another */
-	data->async.rx_buf = data->async.rx_next_buf;
-	data->async.rx_len = data->async.rx_next_len;
-	data->async.rx_next_buf = NULL;
-	data->async.rx_next_len = 0U;
-	data->async.rx_generation++;
-	generation = data->async.rx_generation;
-	evt.type = UART_RX_BUF_REQUEST;
-	if (data->async.cb) {
-		data->async.cb(uart_dev, &evt, data->async.user_data);
-	}
-	if (data->async.rx_generation != generation) {
-		irq_unlock(key);
-		return;
-	}
-
-	/* Notify RX_DISABLED when there is no buffer */
-	if (!data->async.rx_buf) {
+	if (data->async.rx_buf != NULL) {
+		evt.type = UART_RX_BUF_REQUEST;
+	} else if (!data->async.rx_stopping) {
+		data->async.rx_len = 0U;
 		uart_esp32_irq_rx_disable(uart_dev);
-		data->async.rx_stopping = false;
 		k_work_cancel_delayable(&data->async.rx_stop_work);
+		k_work_cancel_delayable(&data->async.rx_timeout_work);
 #ifdef CONFIG_PM
 		uart_esp32_pm_policy_state_lock_put(uart_dev, RX_INT);
 #endif
-		k_work_cancel_delayable(&data->async.rx_timeout_work);
 		evt.type = UART_RX_DISABLED;
-		if (data->async.cb) {
-			data->async.cb(uart_dev, &evt, data->async.user_data);
-		}
 	} else {
-		/* Reload DMA with new buffer */
-		dma_reload(config->dma_dev, config->rx_dma_channel, 0, (uint32_t)data->async.rx_buf,
-			   data->async.rx_len);
-		dma_start(config->dma_dev, config->rx_dma_channel);
-		uhci_ll_rx_set_packet_threshold(data->uhci_dev, data->async.rx_len);
-		uart_esp32_async_timer_start(&data->async.rx_timeout_work, data->async.rx_timeout);
+		goto unlock;
 	}
 
+	if (data->async.cb) {
+		data->async.cb(uart_dev, &evt, data->async.user_data);
+	}
+
+unlock:
 	irq_unlock(key);
 }
 
@@ -1127,15 +1143,13 @@ static void uart_esp32_async_rx_stop(struct k_work *work)
 	unsigned int key = irq_lock();
 	int err;
 	struct uart_event evt = {0};
-	size_t rx_count;
 
 	if (!data->async.rx_stopping) {
 		goto unlock;
 	}
 
-	data->async.rx_stopping = false;
-
 	if (data->async.rx_len == 0U) {
+		data->async.rx_stopping = false;
 		goto unlock;
 	}
 
@@ -1145,6 +1159,7 @@ static void uart_esp32_async_rx_stop(struct k_work *work)
 #ifdef CONFIG_PM
 		uart_esp32_pm_policy_state_lock_put(dev, RX_INT);
 #endif
+		data->async.rx_stopping = false;
 		goto unlock;
 	}
 
@@ -1152,21 +1167,25 @@ static void uart_esp32_async_rx_stop(struct k_work *work)
 	uart_esp32_pm_policy_state_lock_put(dev, RX_INT);
 #endif
 	data->async.rx_generation++;
-	rx_count = data->async.rx_counter;
-	if (rx_count > data->async.rx_len) {
-		rx_count = data->async.rx_len;
-	}
+	if (data->async.rx_buf != NULL) {
+		size_t rx_count = MIN(data->async.rx_counter, data->async.rx_len);
 
-	/*If any bytes have been received notify RX_RDY*/
-	if (data->async.rx_offset < rx_count) {
-		size_t length = rx_count - data->async.rx_offset;
+		if (data->async.rx_offset < rx_count) {
+			size_t length = rx_count - data->async.rx_offset;
 
-		uart_esp32_async_rx_invd(data, data->async.rx_offset, length);
+			uart_esp32_async_rx_invd(data, data->async.rx_offset, length);
 
-		evt.type = UART_RX_RDY;
-		evt.data.rx.buf = data->async.rx_buf;
-		evt.data.rx.len = length;
-		evt.data.rx.offset = data->async.rx_offset;
+			evt.type = UART_RX_RDY;
+			evt.data.rx.buf = data->async.rx_buf;
+			evt.data.rx.len = length;
+			evt.data.rx.offset = data->async.rx_offset;
+			if (data->async.cb) {
+				data->async.cb(dev, &evt, data->async.user_data);
+			}
+		}
+
+		evt.type = UART_RX_BUF_RELEASED;
+		evt.data.rx_buf.buf = data->async.rx_buf;
 		if (data->async.cb) {
 			data->async.cb(dev, &evt, data->async.user_data);
 		}
@@ -1174,15 +1193,6 @@ static void uart_esp32_async_rx_stop(struct k_work *work)
 
 	data->async.rx_offset = 0;
 	data->async.rx_counter = 0;
-
-	/* Release current buffer*/
-	evt.type = UART_RX_BUF_RELEASED;
-	evt.data.rx_buf.buf = data->async.rx_buf;
-
-	if (data->async.cb) {
-		data->async.cb(dev, &evt, data->async.user_data);
-	}
-
 	data->async.rx_len = 0;
 	data->async.rx_buf = NULL;
 
@@ -1198,7 +1208,7 @@ static void uart_esp32_async_rx_stop(struct k_work *work)
 		data->async.rx_next_buf = NULL;
 	}
 
-	/*Notify UART_RX_DISABLED*/
+	data->async.rx_stopping = false;
 	evt.type = UART_RX_DISABLED;
 	if (data->async.cb) {
 		data->async.cb(dev, &evt, data->async.user_data);
@@ -1306,7 +1316,7 @@ static bool uart_esp32_tx_dma_capable(const uint8_t *buf)
 		return true;
 	}
 
-#if defined(CONFIG_ESP_SPIRAM)
+#if defined(CONFIG_SOC_FAMILY_ESPRESSIF_SPIRAM)
 	if (esp_ptr_dma_ext_capable(buf)) {
 		return true;
 	}
@@ -1326,8 +1336,6 @@ static int uart_esp32_async_tx(const struct device *dev, const uint8_t *buf, siz
 {
 	const struct uart_esp32_config *config = dev->config;
 	struct uart_esp32_data *data = dev->data;
-	struct dma_config dma_cfg = {0};
-	struct dma_block_config dma_blk = {0};
 	struct dma_status dma_status = {0};
 	uart_hw_flowcontrol_t hw_flow;
 	int err = 0;
@@ -1336,6 +1344,16 @@ static int uart_esp32_async_tx(const struct device *dev, const uint8_t *buf, siz
 	if (config->tx_dma_channel == 0xFF) {
 		LOG_ERR("Tx DMA channel is not configured");
 		err = -ENOTSUP;
+		goto unlock;
+	}
+
+	if (len == 0U) {
+		err = -EINVAL;
+		goto unlock;
+	}
+
+	if (data->async.tx_len != 0U) {
+		err = -EBUSY;
 		goto unlock;
 	}
 
@@ -1351,33 +1369,38 @@ static int uart_esp32_async_tx(const struct device *dev, const uint8_t *buf, siz
 		goto unlock;
 	}
 
-	if (dma_status.busy || data->async.tx_len != 0U) {
+	if (dma_status.busy) {
 		LOG_ERR("Tx DMA Channel is busy");
 		err = -EBUSY;
 		goto unlock;
 	}
 
-	data->async.tx_buf = buf;
-	data->async.tx_len = len;
+	if (data->async.tx_dma_configured) {
+		err = dma_reload(config->dma_dev, config->tx_dma_channel, (uint32_t)buf, 0, len);
+	} else {
+		struct dma_block_config dma_blk = {
+			.block_size = len,
+			.source_address = (uint32_t)buf,
+		};
+		struct dma_config dma_cfg = {
+			.channel_direction = MEMORY_TO_PERIPHERAL,
+			.dma_callback = uart_esp32_dma_tx_done,
+			.user_data = (void *)dev,
+			.dma_slot = ESP_GDMA_TRIG_PERIPH_UHCI0,
+			.block_count = 1,
+			.head_block = &dma_blk,
+		};
 
-	dma_cfg.channel_direction = MEMORY_TO_PERIPHERAL;
-	dma_cfg.dma_callback = uart_esp32_dma_tx_done;
-	dma_cfg.user_data = (void *)dev;
-	dma_cfg.dma_slot = ESP_GDMA_TRIG_PERIPH_UHCI0;
-	dma_cfg.block_count = 1;
-	dma_cfg.head_block = &dma_blk;
-	dma_blk.block_size = len;
-	dma_blk.source_address = (uint32_t)buf;
-
-	sys_cache_data_flush_range((void *)buf, len);
-
-	err = dma_config(config->dma_dev, config->tx_dma_channel, &dma_cfg);
-	if (err) {
-		LOG_ERR("Error configuring Tx DMA (%d)", err);
-		data->async.tx_buf = NULL;
-		data->async.tx_len = 0U;
+		err = dma_config(config->dma_dev, config->tx_dma_channel, &dma_cfg);
+		data->async.tx_dma_configured = (err == 0);
+	}
+	if (err != 0) {
+		LOG_ERR("Error preparing Tx DMA (%d)", err);
 		goto unlock;
 	}
+
+	data->async.tx_buf = buf;
+	data->async.tx_len = len;
 
 	uart_hal_get_hw_flow_ctrl(&data->hal, &hw_flow);
 	if (hw_flow == UART_HW_FLOWCTRL_CTS_RTS) {
@@ -1437,12 +1460,13 @@ static int uart_esp32_async_rx_enable(const struct device *dev, uint8_t *buf, si
 		return err;
 	}
 
-	if (dma_status.busy || data->async.rx_stopping) {
-		LOG_ERR("Rx DMA Channel is busy");
-		return -EBUSY;
-	}
-
 	unsigned int key = irq_lock();
+
+	if (dma_status.busy || data->async.rx_len != 0U || data->async.rx_stopping) {
+		LOG_ERR("Rx DMA Channel is busy");
+		err = -EBUSY;
+		goto unlock;
+	}
 
 	data->async.rx_buf = buf;
 	data->async.rx_len = len;
@@ -1540,15 +1564,25 @@ unlock:
 static int uart_esp32_async_rx_buf_rsp(const struct device *dev, uint8_t *buf, size_t len)
 {
 	struct uart_esp32_data *data = dev->data;
+	unsigned int key;
+	int err = 0;
 
 	if (buf == NULL || len == 0U || len > UHCI_LL_MAX_RECEIVE_PACKET_THRESHOLD) {
 		return -EINVAL;
 	}
 
-	data->async.rx_next_buf = buf;
-	data->async.rx_next_len = len;
+	key = irq_lock();
+	if (data->async.rx_len == 0U || data->async.rx_stopping) {
+		err = -EACCES;
+	} else if (data->async.rx_next_buf != NULL) {
+		err = -EBUSY;
+	} else {
+		data->async.rx_next_buf = buf;
+		data->async.rx_next_len = len;
+	}
+	irq_unlock(key);
 
-	return 0;
+	return err;
 }
 
 static int uart_esp32_async_rx_disable(const struct device *dev)
@@ -1591,7 +1625,7 @@ static esp_err_t uart_create_sleep_retention_cb(void *arg)
 
 static void uart_esp32_sleep_retention_init(int port)
 {
-	if (port == CONFIG_ESP_CONSOLE_UART_NUM) {
+	if (port == CONFIG_SOC_FAMILY_ESPRESSIF_CONSOLE_UART_NUM) {
 		return;
 	}
 
@@ -1646,12 +1680,15 @@ static int uart_esp32_pm_action(const struct device *dev, enum pm_device_action 
 
 	switch (action) {
 	case PM_DEVICE_ACTION_RESUME:
-#if CONFIG_UART_ASYNC_API && CONFIG_ESP32_PM_POWER_DOWN_PERIPHERAL_IN_LIGHT_SLEEP
+#if CONFIG_UART_ASYNC_API && CONFIG_SOC_FAMILY_ESPRESSIF_PM_POWER_DOWN_PERIPHERAL_IN_LIGHT_SLEEP
 		/*
 		 * UHCI has no sleep-retention link and is reset when the peripheral
 		 * power domain is powered down. Re-apply configuration on wake.
 		 */
 		if (config->dma_dev != NULL) {
+			struct uart_esp32_data *data = dev->data;
+
+			data->async.tx_dma_configured = false;
 			uart_esp32_uhci_hw_init(dev);
 		}
 #endif
@@ -1788,6 +1825,11 @@ static DEVICE_API(uart, uart_esp32_api) = {
 #define ESP_UART_UHCI_INIT(n)
 #endif
 
+#define ESP_UART_RX_FIFO_THRESH(idx)                                                               \
+	DT_INST_PROP_OR(idx, rx_fifo_threshold, CONFIG_UART_ESP32_RX_FIFO_THRESH)
+#define ESP_UART_TX_FIFO_THRESH(idx)                                                               \
+	DT_INST_PROP_OR(idx, tx_fifo_threshold, CONFIG_UART_ESP32_TX_FIFO_THRESH)
+
 #define ESP32_UART_INIT(idx)                                                                       \
                                                                                                    \
 	PINCTRL_DT_INST_DEFINE(idx);                                                               \
@@ -1801,6 +1843,9 @@ static DEVICE_API(uart, uart_esp32_api) = {
 		.irq_flags = DT_INST_IRQ_BY_IDX(idx, 0, flags),                                    \
 		.tx_invert = DT_INST_PROP_OR(idx, tx_invert, false),                               \
 		.rx_invert = DT_INST_PROP_OR(idx, rx_invert, false),                               \
+		.rx_fifo_thresh = ESP_UART_RX_FIFO_THRESH(idx),                                    \
+		.tx_fifo_thresh = ESP_UART_TX_FIFO_THRESH(idx),                                    \
+		.rx_timeout = DT_INST_PROP(idx, rx_timeout),                                       \
 		ESP_UART_DMA_INIT(idx)};                                                           \
                                                                                                    \
 	static struct uart_esp32_data uart_esp32_data_##idx = {                                    \

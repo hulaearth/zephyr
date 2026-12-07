@@ -11,6 +11,7 @@
 #include <dt-bindings/gpio/gpio.h>
 #include <zephyr/dt-bindings/gpio/arduino-header-r3.h>
 #include <zephyr/dt-bindings/input/input-event-codes.h>
+#include <zephyr/dt-bindings/adc/adc.h>
 
 / {
 	compatible = "nxp,mcxe32b";
@@ -21,6 +22,9 @@
 		led1 = &green_led;
 		led2 = &blue_led;
 		sw0 = &user_button;
+		rtc = &counter_rtc;
+		die-temp0 = &tempsense;
+		i2s-node0 = &sai_0;
 	};
 
 	chosen {
@@ -31,6 +35,7 @@
 		zephyr,code-partition = &code_partition;
 		zephyr,console = &lpuart_5;
 		zephyr,canbus = &flexcan_0;
+		zephyr,crc = &crc;
 	};
 
 	leds {
@@ -120,6 +125,10 @@
 	clock-frequency = <DT_FREQ_M(160)>;
 };
 
+&edma {
+	status = "okay";
+};
+
 &gpiob_h {
 	status = "okay";
 };
@@ -203,5 +212,115 @@
 };
 
 &adc_0 {
+	#address-cells = <1>;
+	#size-cells = <0>;
+
+	/*
+	 * Conversion clock = module clock / 8. The ETS output has a high source
+	 * impedance and needs the longer sampling window to settle.
+	 */
+	conv-clk-freq-div-factor = <3>;
+	status = "okay";
+
+	/* Logical channel 0 => physical channel 49 (internal ETS input) */
+	channel@0 {
+		reg = <0>;
+		zephyr,gain = "ADC_GAIN_1";
+		zephyr,reference = "ADC_REF_VDD_1";
+		zephyr,vref-mv = <3300>;
+		zephyr,acquisition-time = <ADC_ACQ_TIME_DEFAULT>;
+		zephyr,resolution = <15>;
+		zephyr,input-positive = <49>;
+	};
+};
+
+&wkpu {
+	status = "okay";
+};
+
+&trgmux {
+	status = "okay";
+};
+
+&crc {
+	status = "okay";
+};
+
+&rtc {
+	run-in-debug;
+	status = "okay";
+};
+
+&counter_rtc {
+	status = "okay";
+};
+
+&tempsense {
+	io-channels = <&adc_0 0>;
+	status = "okay";
+};
+
+/* Unique chip ID, used by the EMAC driver to derive a MAC address */
+&uid {
+	status = "okay";
+};
+
+&emac {
+	pinctrl-0 = <&pinmux_emac>;
+	pinctrl-names = "default";
+	phy-connection-type = "rmii";
+	phy-handle = <&eth_phy>;
+	status = "okay";
+};
+
+&mdio {
+	pinctrl-0 = <&pinmux_emac_mdio>;
+	pinctrl-names = "default";
+	status = "okay";
+
+	/* Microchip LAN8741 */
+	eth_phy: ethernet-phy@0 {
+		compatible = "ethernet-phy";
+		reg = <0x00>;
+		reset-gpios = <&gpioc_l 3 GPIO_ACTIVE_LOW>;
+		reset-assert-us = <25000>;
+		reset-deassert-us = <25000>;
+	};
+};
+
+&sai_0 {
+	pinctrl-0 = <&pinmux_sai_0>;
+	pinctrl-names = "default";
+	nxp,tx-channel = <1>;
+	status = "okay";
+};
+
+&flexio {
+	status = "okay";
+};
+
+&emios_0 {
+	global-prescaler = <16>;
+	status = "okay";
+
+	emios0_pwm: pwm {
+		pinctrl-0 = <&pinmux_emios0_pwm>;
+		pinctrl-names = "default";
+		status = "okay";
+
+		pwm8 {
+			channel = <8>;
+			mode = "OPWFMB";
+			counter-bus-type = "BUS_INTERNAL";
+			prescaler = <1>;
+		};
+	};
+};
+
+&emios_1 {
+	status = "okay";
+};
+
+&emios_2 {
 	status = "okay";
 };

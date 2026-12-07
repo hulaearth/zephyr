@@ -15,7 +15,7 @@
  * @brief Connection management
  * @defgroup bt_conn Connection management
  * @since 1.0
- * @version 1.0.1
+ * @version 1.1.0
  * @ingroup bluetooth
  * @{
  */
@@ -1070,13 +1070,18 @@ void bt_conn_foreach(enum bt_conn_type type,
 
 /** @brief Look up an existing connection by address.
  *
- *  Look up an existing connection based on the remote address.
+ *  Look up an existing connection based on the remote address. If several
+ *  connection objects match, an established connection is returned ahead of the
+ *  others. The object of a disconnected connection, which can stay referenced,
+ *  is returned only if no other matches: use bt_conn_get_info() to tell.
  *
  *  The caller gets a new reference to the connection object which must be
  *  released with bt_conn_unref() once done using the object.
  *
  *  @param id   Local identity (in most cases BT_ID_DEFAULT).
- *  @param peer Remote address.
+ *  @param peer Remote address: the identity address, or the address the peer
+ *              used when the connection was established, which can be a
+ *              resolvable private address.
  *
  *  @return Connection object or NULL if not found.
  */
@@ -1107,7 +1112,8 @@ struct bt_conn_le_info {
 	/** Source (Local) Identity Address */
 	const bt_addr_le_t *src;
 	/** Destination (Remote) Identity Address or remote Resolvable Private
-	 *  Address (RPA) before identity has been resolved.
+	 *  Address (RPA) before identity has been resolved. For a CIS, the
+	 *  address of the peer when the CIS was set up.
 	 */
 	const bt_addr_le_t *dst;
 	/** Local device address used during connection setup. */
@@ -1460,11 +1466,16 @@ struct bt_conn_tmp_str bt_conn_dst_tmp_str(const struct bt_conn *conn);
  *
  * @param _conn Pointer to the connection object.
  *
- * @return A string pointer which is only valid until the end of the full expression.
+ * @return A string pointer which is only valid until the end of the enclosing block
+ *         in C, and until the end of the full expression in C++.
  *         In practice this means that this is primarily useful as an input parameter
  *         to printk/printf or logging calls.
  */
+#if defined(__cplusplus)
 #define bt_conn_dst_str(_conn) bt_conn_dst_tmp_str(_conn).str
+#else
+#define bt_conn_dst_str(_conn) (((struct bt_conn_tmp_str[]){ bt_conn_dst_tmp_str(_conn) })[0].str)
+#endif
 
 /** @brief Function to determine the type of a connection
  *
@@ -1903,7 +1914,8 @@ struct bt_conn_le_create_param {
 
 /** @brief Initiate an LE connection to a remote device.
  *
- *  Allows initiate new LE link to remote peer using its address.
+ *  Allows initiate new LE link to remote peer using its address. The object of
+ *  an earlier connection to the peer, when still referenced, is not used.
  *
  *  The caller gets a new reference to the connection object which must be
  *  released with bt_conn_unref() once done using the object. If
@@ -1978,6 +1990,7 @@ int bt_conn_le_create_synced(const struct bt_le_ext_adv *adv,
  *
  *  @return Zero on success or (negative) error code on failure.
  *  @return -ENOMEM No free connection object available.
+ *  @retval -ENOTSUP The Controller does not support LE.
  */
 int bt_conn_le_create_auto(const struct bt_conn_le_create_param *create_param,
 			   const struct bt_le_conn_param *conn_param);
@@ -3216,12 +3229,17 @@ struct bt_conn_auth_info_cb {
 
 /** @brief Register authentication callbacks.
  *
- *  Register callbacks to handle authenticated pairing. Passing NULL
- *  unregisters a previous callbacks structure.
+ *  Register callbacks to handle authenticated pairing. Only one callbacks
+ *  structure can be registered at a time. Passing NULL unregisters the
+ *  current callbacks structure.
  *
  *  @param cb Callback struct.
  *
- *  @return Zero on success or negative error code otherwise
+ *  @retval 0 Success.
+ *  @retval -EEXIST @p cb is already registered.
+ *  @retval -EALREADY Another callbacks structure is already registered.
+ *  @retval -EINVAL @p cb provides interactive callbacks without a
+ *          @c cancel callback.
  */
 int bt_conn_auth_cb_register(const struct bt_conn_auth_cb *cb);
 
@@ -3373,7 +3391,8 @@ struct bt_br_conn_param {
 
 /** @brief Initiate an BR/EDR connection to a remote device.
  *
- *  Allows initiate new BR/EDR link to remote peer using its address.
+ *  Allows initiate new BR/EDR link to remote peer using its address. The object
+ *  of an earlier connection to the peer, when still referenced, is not used.
  *
  *  The caller gets a new reference to the connection object which must be
  *  released with bt_conn_unref() once done using the object.
@@ -3388,7 +3407,9 @@ struct bt_conn *bt_conn_create_br(const bt_addr_t *peer,
 
 /** @brief Look up an existing BR connection by address.
  *
- *  Look up an existing BR connection based on the remote address.
+ *  Look up an existing BR connection based on the remote address. A connection
+ *  that has been disconnected is not found, also when its object is still
+ *  referenced.
  *
  *  The caller gets a new reference to the connection object which must be
  *  released with bt_conn_unref() once done using the object.
