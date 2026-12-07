@@ -86,6 +86,7 @@ static void lptim_compare_program(uint64_t now)
 static void lptim_irq_handler(const struct device *unused)
 {
 	ARG_UNUSED(unused);
+	k_spinlock_key_t clock_key = sys_clock_lock();
 	k_spinlock_key_t key = k_spin_lock(&lock);
 	const uint32_t status = LL_LPTIM_ReadReg(LPTIM, ISR);
 	const uint64_t now = lptim_compare_now();
@@ -111,6 +112,7 @@ static void lptim_irq_handler(const struct device *unused)
 	if (now < compare_deadline) {
 		lptim_compare_program(now);
 		k_spin_unlock(&lock, key);
+		sys_clock_unlock(clock_key);
 		return;
 	}
 
@@ -126,7 +128,7 @@ static void lptim_irq_handler(const struct device *unused)
 	k_spin_unlock(&lock, key);
 
 	/* The kernel selects the next deadline during announce. */
-	sys_clock_announce(elapsed);
+	sys_clock_announce_locked(elapsed, clock_key);
 }
 
 static uint64_t lptim_compare_service_at(uint64_t now, uint32_t ticks)
