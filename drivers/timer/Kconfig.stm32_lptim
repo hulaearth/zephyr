@@ -33,7 +33,7 @@ menuconfig STM32_LPTIM_TIMER
 if STM32_LPTIM_TIMER
 
 config STM32_LPTIM_N6_COMPARE_CLOCK
-	bool "Use a free-running LPTIM1 with a compare alarm on STM32N6 [EXPERIMENTAL]"
+	bool "Use a free-running LPTIM1 with a compare alarm on STM32N6"
 	depends on SOC_SERIES_STM32N6X && DT_HAS_ST_STM32U5_LPTIM_ENABLED && TICKLESS_KERNEL
 	depends on STM32_LPTIM_CLOCK_LSE
 	depends on !STM32_LPTIM_STDBY_TIMER && !SYSTEM_CLOCK_SLOPPY_IDLE && !SMP

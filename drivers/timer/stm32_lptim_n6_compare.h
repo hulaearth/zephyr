@@ -2,7 +2,10 @@
 
 /* Included by stm32_lptim_timer.c after the synchronized CNT reader. */
 #define LPTIM_COMPARE_HORIZON 0x8000U
-#define LPTIM_COMPARE_LEAD MAX(2U, DIV_ROUND_UP(4U, DT_PROP(LPTIM_SYSTIMER_NODE, st_prescaler)) + 1U)
+#define LPTIM_COMPARE_ACK_GUARD 2U
+#define LPTIM_COMPARE_LEAD \
+	MAX(LPTIM_COMPARE_ACK_GUARD + 1U, \
+	    DIV_ROUND_UP(4U, DT_PROP(LPTIM_SYSTIMER_NODE, st_prescaler)) + 1U)
 #define LPTIM_COUNTS_PER_TICK \
 	(CONFIG_STM32_LPTIM_CLOCK / DT_PROP(LPTIM_SYSTIMER_NODE, st_prescaler) / \
 	 CONFIG_SYS_CLOCK_TICKS_PER_SEC)
@@ -103,8 +106,10 @@ static void lptim_irq_handler(const struct device *unused)
 		LL_LPTIM_ClearFlag_CMP1OK(LPTIM);
 		compare_write_pending = false;
 		lptim_compare_trace.write_acks++;
-		if (compare_irq_at <= now + 1U) {
-			/* Equality may have already passed at acknowledgement. */
+		if (compare_irq_at <= now + LPTIM_COMPARE_ACK_GUARD) {
+			/* Equality is one count before the IRQ. Allow one count
+			 * for a stale counter sample when the write completes.
+			 */
 			compare_programmed_deadline = 0U;
 			lptim_compare_trace.late_acks++;
 		}
