@@ -84,11 +84,14 @@ static uint32_t lptim_clock_presc = DT_PROP(LPTIM_SYSTIMER_NODE, st_prescaler);
 #define LPTIM_ARROK_POLL_LIMIT 100000U
 #endif
 
+#ifndef CONFIG_STM32_LPTIM_N6_COMPARE_CLOCK
 static uint64_t accumulated_lptim_cnt;
 /* Next autoreload value to set */
 static uint32_t autoreload_next;
 /* Indicate if the autoreload register is ready for a write */
 static bool autoreload_ready = true;
+
+#endif
 
 static struct k_spinlock lock;
 
@@ -232,10 +235,13 @@ static void lptim_freeze_during_debug(void)
 #endif /* CONFIG_DEBUG */
 }
 
+#ifndef CONFIG_STM32_LPTIM_N6_COMPARE_CLOCK
 static inline bool arrm_state_get(void)
 {
 	return (LL_LPTIM_IsActiveFlag_ARRM(LPTIM) && LL_LPTIM_IsEnabledIT_ARRM(LPTIM));
 }
+
+#endif
 
 static inline uint32_t z_clock_lptim_getcounter(void)
 {
@@ -254,6 +260,9 @@ static inline uint32_t z_clock_lptim_getcounter(void)
 	return lp_time;
 }
 
+#ifdef CONFIG_STM32_LPTIM_N6_COMPARE_CLOCK
+#include "stm32_lptim_n6_compare.h"
+#else
 static bool lptim_handle_arrok(void)
 {
 	if ((LL_LPTIM_IsActiveFlag_ARROK(LPTIM) != 0)
@@ -572,6 +581,8 @@ uint32_t sys_clock_elapsed(void)
 	return (uint32_t)(ret);
 }
 
+#endif /* CONFIG_STM32_LPTIM_N6_COMPARE_CLOCK */
+
 uint32_t sys_clock_cycle_get_32(void)
 {
 	return (uint32_t)sys_clock_cycle_get_64();
@@ -585,7 +596,11 @@ uint64_t sys_clock_cycle_get_64(void)
 
 	k_spinlock_key_t key = k_spin_lock(&lock);
 
+#ifdef CONFIG_STM32_LPTIM_N6_COMPARE_CLOCK
+	lp_time = lptim_compare_now();
+#else
 	lp_time = accumulated_lptim_cnt + sys_clock_lp_time_get();
+#endif
 	hw_cycles_per_sec = sys_clock_hw_cycles_per_sec();
 
 	/* Scale quotient and remainder separately to avoid a wide intermediate product. */
@@ -611,7 +626,6 @@ void stm32_lptim_wait_ready(void)
 
 static int sys_clock_driver_init(void)
 {
-	uint32_t count_per_tick;
 	int err;
 
 	/* Reset timer to default state using RCC */
@@ -702,7 +716,9 @@ static int sys_clock_driver_init(void)
 	IRQ_CONNECT(DT_IRQN(LPTIM_SYSTIMER_NODE),
 		    DT_IRQ(LPTIM_SYSTIMER_NODE, priority),
 		    lptim_irq_handler, 0, 0);
+#ifndef CONFIG_STM32_LPTIM_N6_COMPARE_CLOCK
 	irq_enable(DT_IRQN(LPTIM_SYSTIMER_NODE));
+#endif
 
 #ifdef CONFIG_SOC_SERIES_STM32WLX
 	/* Enable the LPTIM wakeup EXTI line */
@@ -728,6 +744,29 @@ static int sys_clock_driver_init(void)
 	LL_LPTIM_ClearFlag_DIEROK(LPTIM);
 #endif
 
+#ifdef CONFIG_STM32_LPTIM_N6_COMPARE_CLOCK
+	LL_LPTIM_Enable(LPTIM);
+	LL_LPTIM_CC_EnableChannel(LPTIM, LL_LPTIM_CHANNEL_CH1);
+	LL_LPTIM_SetAutoReload(LPTIM, UINT16_MAX);
+	uint32_t remaining = 100000U;
+
+	while (!LL_LPTIM_IsActiveFlag_ARROK(LPTIM) && remaining != 0U) {
+		remaining--;
+	}
+	if (remaining == 0U) {
+		return -EIO;
+	}
+	LL_LPTIM_ClearFlag_ARROK(LPTIM);
+	LL_LPTIM_EnableIT_CC1(LPTIM);
+	stm32_lptim_wait_ready();
+	LL_LPTIM_ClearFlag_CC1(LPTIM);
+	LL_LPTIM_EnableIT_CMP1OK(LPTIM);
+	stm32_lptim_wait_ready();
+	LL_LPTIM_ClearFlag_CMP1OK(LPTIM);
+	LL_LPTIM_StartCounter(LPTIM, LL_LPTIM_OPERATING_MODE_CONTINUOUS);
+	sys_clock_set_timeout(SYS_CLOCK_MAX_WAIT, false);
+	irq_enable(DT_IRQN(LPTIM_SYSTIMER_NODE));
+#else
 #if DT_HAS_COMPAT_STATUS_OKAY(st_stm32u5_lptim)
 	/* Enable the LPTIM before proceeding with configuration */
 	LL_LPTIM_Enable(LPTIM);
@@ -764,13 +803,15 @@ static int sys_clock_driver_init(void)
 		lptim_set_autoreload(lptim_time_base - 1U);
 	} else {
 		/* nb of LPTIM counter unit per kernel tick (depends on lptim clock prescaler) */
-		count_per_tick = (lptim_clock_freq / CONFIG_SYS_CLOCK_TICKS_PER_SEC);
+		uint32_t count_per_tick = lptim_clock_freq / CONFIG_SYS_CLOCK_TICKS_PER_SEC;
 		/* LPTIM is triggered on a Tick period */
 		lptim_set_autoreload(count_per_tick - 1);
 	}
 
 	/* Start the LPTIM counter in continuous mode */
 	LL_LPTIM_StartCounter(LPTIM, LL_LPTIM_OPERATING_MODE_CONTINUOUS);
+
+#endif /* CONFIG_STM32_LPTIM_N6_COMPARE_CLOCK */
 
 	/* Freeze LPTIM during debug */
 	lptim_freeze_during_debug();

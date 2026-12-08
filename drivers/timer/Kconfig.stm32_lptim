@@ -32,6 +32,16 @@ menuconfig STM32_LPTIM_TIMER
 
 if STM32_LPTIM_TIMER
 
+config STM32_LPTIM_N6_COMPARE_CLOCK
+	bool "Use a free-running LPTIM1 with a compare alarm on STM32N6"
+	depends on SOC_SERIES_STM32N6X && DT_HAS_ST_STM32U5_LPTIM_ENABLED && TICKLESS_KERNEL
+	depends on STM32_LPTIM_CLOCK_LSE
+	depends on !STM32_LPTIM_STDBY_TIMER && !SYSTEM_CLOCK_SLOPPY_IDLE && !SMP
+	help
+	  Keep the counter period fixed. Set channel 1 compare for deadlines
+	  and use counter samples for elapsed time. The driver schedules a
+	  maintenance wake if a deadline is more than half a counter wrap away.
+
 # Invisible symbols exposing the selected LPTIM source to Kconfig
 # NOTE: the values 2/3 correspond too STM32_SRC_LSE/STM32_SRC_LSI
 # defined in include/zephyr/dt-bindings/clock/stm32_common_clocks.h
