@@ -165,25 +165,10 @@ static bool bad_stack_pointer(struct arch_esf *esf)
 	 */
 	uintptr_t sp = (uintptr_t)esf + sizeof(struct arch_esf);
 
-#ifdef CONFIG_USERSPACE
-	if (_current->arch.priv_stack_start != 0 &&
-	    sp >= _current->arch.priv_stack_start &&
-	    sp <  _current->arch.priv_stack_start + Z_RISCV_STACK_GUARD_SIZE) {
-		return true;
-	}
-
-	if (z_stack_is_user_capable(_current->stack_obj) &&
-	    sp >= _current->stack_info.start - K_THREAD_STACK_RESERVED &&
-	    sp <  _current->stack_info.start - K_THREAD_STACK_RESERVED
-		  + Z_RISCV_STACK_GUARD_SIZE) {
-		return true;
-	}
-#endif /* CONFIG_USERSPACE */
-
 #if CONFIG_MULTITHREADING
-	if (sp >= _current->stack_info.start - K_KERNEL_STACK_RESERVED &&
-	    sp <  _current->stack_info.start - K_KERNEL_STACK_RESERVED
-		  + Z_RISCV_STACK_GUARD_SIZE) {
+	uintptr_t guard = z_riscv_pmp_stack_guard_start(_current);
+
+	if (sp >= guard && sp < guard + Z_RISCV_STACK_GUARD_SIZE) {
 		return true;
 	}
 #else
@@ -223,6 +208,30 @@ static bool bad_stack_pointer(struct arch_esf *esf)
 
 void z_riscv_fault(struct arch_esf *esf)
 {
+#ifdef CONFIG_RISCV_HAS_CUSTOM_FAULT_HANDLER
+	if (z_riscv_custom_fault_handler(esf)) {
+		return;
+	}
+#endif /* CONFIG_RISCV_HAS_CUSTOM_FAULT_HANDLER */
+
+#ifdef CONFIG_RISCV_MMU
+	unsigned long mcause;
+
+	mcause = csr_read(scause);
+	mcause &= CONFIG_RISCV_MCAUSE_EXCEPTION_MASK;
+
+	if (mcause == RISCV_EXC_INST_PAGE_FAULT ||
+	    mcause == RISCV_EXC_LOAD_PAGE_FAULT ||
+	    mcause == RISCV_EXC_STORE_PAGE_FAULT) {
+		/*
+		 * TODO: demand paging - pass the faulting address (stval)
+		 * to z_page_fault() to allow the kernel to resolve the
+		 * fault on-demand. For now fall through to fatal error
+		 * handling.
+		 */
+	}
+#endif /* CONFIG_RISCV_MMU */
+
 #ifdef CONFIG_USERSPACE
 	/*
 	 * Perform an assessment whether an PMP fault shall be

@@ -30,9 +30,9 @@
 #include "pdu.h"
 
 #include "lll.h"
-#include "lll/lll_adv_types.h"
+#include "lll_adv_types.h"
 #include "lll_adv.h"
-#include "lll/lll_adv_pdu.h"
+#include "lll_adv_pdu.h"
 #include "lll_adv_iso.h"
 #include "lll/lll_df_types.h"
 #include "lll_sync.h"
@@ -129,6 +129,10 @@ BUILD_ASSERT(ISO_RX_HEADER_SIZE == offsetof(struct pdu_cis, payload));
 			    MAX(MAX(LL_BIS_OCTETS_RX_MAX, LL_CIS_OCTETS_RX_MAX), \
 				LL_VND_OCTETS_RX_MIN))
 
+/* Bytes the radio appends after the PDU (vendor RX PDU metadata) */
+#define NODE_RX_USER_OVERHEAD COND_CODE_1(CONFIG_BT_CTLR_RX_PDU_META, \
+					  (BT_CTLR_USER_RX_BUFFER_OVERHEAD), (0U))
+
 /* Declare the ISO rx node RXFIFO. This is a composite pool-backed MFIFO for
  * rx_nodes. The declaration constructs the following data structures:
  * - mfifo_iso_rx:    FIFO with pointers to PDU buffers
@@ -138,8 +142,9 @@ BUILD_ASSERT(ISO_RX_HEADER_SIZE == offsetof(struct pdu_cis, payload));
  * One extra rx buffer is reserved for empty ISO PDU reception.
  * Two extra links are reserved for use by the ll_iso_rx and ull_iso_rx memq.
  */
-static RXFIFO_DEFINE(iso_rx, ((NODE_RX_HEADER_SIZE) + (ISO_RX_BUFFER_SIZE)),
-			     (CONFIG_BT_CTLR_ISO_RX_BUFFERS + 1U), 2U);
+static RXFIFO_DEFINE(iso_rx,
+		     ((NODE_RX_HEADER_SIZE) + (ISO_RX_BUFFER_SIZE) + (NODE_RX_USER_OVERHEAD)),
+		     (CONFIG_BT_CTLR_ISO_RX_BUFFERS + 1U), 2U);
 
 static MEMQ_DECLARE(ll_iso_rx);
 #if defined(CONFIG_BT_CTLR_ISO_VENDOR_DATA_PATH)
@@ -427,17 +432,20 @@ uint8_t ll_setup_iso_path(uint16_t handle, uint8_t path_dir, uint8_t path_id,
 						sink_sdu_alloc_hci,
 						sink_sdu_emit_hci,
 						sink_sdu_write_hci,
+						sink_sdu_free_hci,
 						&sink_handle);
 		} else {
 			/* Set up vendor specific data path */
 			isoal_sink_sdu_alloc_cb sdu_alloc;
 			isoal_sink_sdu_emit_cb  sdu_emit;
 			isoal_sink_sdu_write_cb sdu_write;
+			isoal_sink_sdu_free_cb  sdu_free;
 
 			/* Request vendor sink callbacks for path */
 			if (IS_ENABLED(CONFIG_BT_CTLR_ISO_VENDOR_DATA_PATH) &&
 			    ll_data_path_sink_create(handle, dp, &sdu_alloc,
-						     &sdu_emit, &sdu_write)) {
+						     &sdu_emit, &sdu_write,
+						     &sdu_free)) {
 				err = isoal_sink_create(handle, role, framed,
 							burst_number,
 							flush_timeout,
@@ -446,7 +454,7 @@ uint8_t ll_setup_iso_path(uint16_t handle, uint8_t path_dir, uint8_t path_id,
 							stream_sync_delay,
 							group_sync_delay,
 							sdu_alloc, sdu_emit,
-							sdu_write,
+							sdu_write, sdu_free,
 							&sink_handle);
 			} else {
 				ull_iso_datapath_release(dp);
@@ -945,7 +953,8 @@ uint8_t ll_iso_receive_test(uint16_t handle, uint8_t payload_type)
 				stream_sync_delay, group_sync_delay,
 				ll_iso_test_sdu_alloc,
 				ll_iso_test_sdu_emit,
-				sink_sdu_write_hci, &sink_handle);
+				sink_sdu_write_hci, sink_sdu_free_hci,
+				&sink_handle);
 	if (err) {
 		/* Error creating test source - cleanup source and
 		 * datapath

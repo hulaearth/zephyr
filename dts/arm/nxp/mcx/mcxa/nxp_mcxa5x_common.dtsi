@@ -825,6 +825,26 @@
 		status = "disabled";
 	};
 
+	vref: vref@bb000 {
+		compatible = "nxp,vref";
+		reg = <0xbb000 0x14>;
+		regulator-name = "mcxa-vref";
+		clocks = <&syscon MCUX_VREF_CLK>;
+		regulator-min-microvolt = <1000000>;
+		regulator-max-microvolt = <2500000>;
+		power-domains = <&core_domain>;
+		nxp,spc = <&spc>;
+		#nxp,reference-cells = <1>;
+		nxp,buffer-startup-delay-us = <400>;
+		nxp,bandgap-startup-time-us = <20>;
+		nxp,current-compensation-en;
+		nxp,internal-voltage-regulator-en;
+		nxp,chop-oscillator-en;
+		/* Low-power analog retention is not configured; DPD also resets registers. */
+		zephyr,disabling-power-states = <&deepsleep &powerdown &deeppowerdown>;
+		status = "disabled";
+	};
+
 	porta: pinmux@bc000 {
 		compatible = "nxp,port-pinmux";
 		reg = <0xbc000 0x1000>;
@@ -906,6 +926,7 @@
 		interrupt-names = "common";
 		clocks = <&syscon MCUX_FLEXCAN0_CLK>;
 		number-of-mb = <32>;
+		timing-registers = "encbt";
 		status = "disabled";
 	};
 
@@ -916,6 +937,7 @@
 		interrupt-names = "common";
 		clocks = <&syscon MCUX_FLEXCAN1_CLK>;
 		number-of-mb = <32>;
+		timing-registers = "encbt";
 		status = "disabled";
 	};
 

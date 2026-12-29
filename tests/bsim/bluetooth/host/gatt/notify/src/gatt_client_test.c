@@ -7,6 +7,7 @@
 
 #include <stddef.h>
 #include <errno.h>
+#include <string.h>
 
 #include <zephyr/kernel.h>
 #include <zephyr/types.h>
@@ -16,8 +17,10 @@
 #include <zephyr/bluetooth/uuid.h>
 #include <zephyr/bluetooth/gatt.h>
 
+#include "bsim_args_runner.h"
 #include "babblekit/testcase.h"
 #include "babblekit/flags.h"
+#include "babblekit/sync.h"
 #include "common.h"
 
 DEFINE_FLAG_STATIC(flag_is_connected);
@@ -29,6 +32,7 @@ DEFINE_FLAG_STATIC(flag_short_unsubscribed);
 DEFINE_FLAG_STATIC(flag_read_complete);
 DEFINE_FLAG_STATIC(flag_write_complete);
 DEFINE_FLAG_STATIC(flag_both_subscribed);
+DEFINE_FLAG_STATIC(flag_mtu_exchanged);
 
 static struct bt_conn *g_conn;
 static uint16_t chrc_handle;
@@ -778,6 +782,140 @@ static void test_main_broadcast(void)
 	TEST_PASS_AND_EXIT("GATT client passed");
 }
 
+static atomic_t num_broadcast_long;
+static atomic_t num_broadcast_short;
+
+static void mtu_exchange_cb(struct bt_conn *conn, uint8_t err,
+			    struct bt_gatt_exchange_params *params)
+{
+	ARG_UNUSED(conn);
+	ARG_UNUSED(params);
+
+	TEST_ASSERT(err == 0U, "MTU exchange failed (err 0x%02x)", err);
+
+	SET_FLAG(flag_mtu_exchanged);
+}
+
+static uint8_t broadcast_mtu_notify_cb(struct bt_conn *conn,
+				       struct bt_gatt_subscribe_params *params, const void *data,
+				       uint16_t length)
+{
+	static const uint8_t expected_short[] = {
+		LISTIFY(CHRC_SIZE, IDENTITY_ITEM, (,))
+	};
+	static const uint8_t expected_long[] = {
+		LISTIFY(LONG_CHRC_SIZE, IDENTITY_ITEM, (,))
+	};
+
+	ARG_UNUSED(conn);
+	ARG_UNUSED(params);
+
+	if (data == NULL) {
+		return BT_GATT_ITER_CONTINUE;
+	}
+
+	if (length == LONG_CHRC_SIZE) {
+		TEST_ASSERT(memcmp(data, expected_long, LONG_CHRC_SIZE) == 0,
+			    "Long payload mismatch");
+		(void)atomic_inc(&num_broadcast_long);
+	} else if (length == CHRC_SIZE) {
+		TEST_ASSERT(memcmp(data, expected_short, CHRC_SIZE) == 0,
+			    "Short marker payload mismatch");
+		(void)atomic_inc(&num_broadcast_short);
+	} else {
+		TEST_FAIL("Unexpected payload length %u", length);
+	}
+
+	return BT_GATT_ITER_CONTINUE;
+}
+
+static void run_broadcast_mtu_client(bool large_mtu)
+{
+	static struct bt_gatt_exchange_params exchange_params = {
+		.func = mtu_exchange_cb,
+	};
+	static struct bt_gatt_discover_params disc_params;
+	static struct bt_gatt_subscribe_params sub_params = {
+		.notify = broadcast_mtu_notify_cb,
+		.subscribe = test_both_subscribed,
+		.ccc_handle = BT_GATT_AUTO_DISCOVER_CCC_HANDLE,
+		.disc_params = &disc_params,
+		.end_handle = BT_ATT_LAST_ATTRIBUTE_HANDLE,
+		.value = BT_GATT_CCC_NOTIFY | BT_GATT_CCC_INDICATE,
+	};
+	const bool first = (get_device_nbr() == 0U);
+	int err;
+
+	TEST_ASSERT(bk_sync_init() == 0, "Failed to init sync");
+
+	err = bt_enable(NULL);
+	TEST_ASSERT(err == 0, "Bluetooth init failed (err %d)", err);
+
+	if (!first) {
+		bk_sync_wait();
+	}
+
+	err = bt_le_scan_start(BT_LE_SCAN_PASSIVE, device_found);
+	TEST_ASSERT(err == 0, "Scanning failed to start (err %d)", err);
+	WAIT_FOR_FLAG(flag_is_connected);
+
+	if (large_mtu) {
+		UNSET_FLAG(flag_mtu_exchanged);
+		err = bt_gatt_exchange_mtu(g_conn, &exchange_params);
+		TEST_ASSERT(err == 0, "MTU exchange start failed (err %d)", err);
+		WAIT_FOR_FLAG(flag_mtu_exchanged);
+		TEST_ASSERT(bt_gatt_get_mtu(g_conn) >= LONG_CHRC_SIZE + 3U,
+			    "Unexpected large MTU %u", bt_gatt_get_mtu(g_conn));
+	} else {
+		TEST_ASSERT(bt_gatt_get_mtu(g_conn) == 23U, "Unexpected small MTU %u",
+			    bt_gatt_get_mtu(g_conn));
+	}
+
+	gatt_discover(BT_ATT_CHAN_OPT_UNENHANCED_ONLY);
+	TEST_ASSERT(both_chrc_handle != 0U, "Did not discover both_chrc");
+	TEST_ASSERT(write_chrc_handle != 0U, "Did not discover write_chrc");
+
+	UNSET_FLAG(flag_both_subscribed);
+	sub_params.value_handle = both_chrc_handle;
+	err = bt_gatt_subscribe(g_conn, &sub_params);
+	TEST_ASSERT(err == 0, "Failed to subscribe (err %d)", err);
+	WAIT_FOR_FLAG(flag_both_subscribed);
+
+	gatt_write(BT_ATT_CHAN_OPT_UNENHANCED_ONLY);
+	WAIT_FOR_FLAG(flag_write_complete);
+
+	if (first) {
+		bk_sync_send();
+	}
+
+	WAIT_FOR_VAL(num_broadcast_short, 1);
+
+	if (large_mtu) {
+		TEST_ASSERT(atomic_get(&num_broadcast_long) == 2,
+			    "Expected 2 long values on large-MTU peer, got %ld",
+			    (long)atomic_get(&num_broadcast_long));
+	} else {
+		TEST_ASSERT(atomic_get(&num_broadcast_long) == 0,
+			    "Expected 0 long values on small-MTU peer, got %ld",
+			    (long)atomic_get(&num_broadcast_long));
+	}
+
+	gatt_write(BT_ATT_CHAN_OPT_UNENHANCED_ONLY);
+	WAIT_FOR_FLAG(flag_write_complete);
+
+	TEST_PASS("GATT client passed");
+}
+
+static void test_main_broadcast_small(void)
+{
+	run_broadcast_mtu_client(false);
+}
+
+static void test_main_broadcast_large(void)
+{
+	run_broadcast_mtu_client(true);
+}
+
 static void test_main_reserved_bit(void)
 {
 	int err;
@@ -798,6 +936,77 @@ static void test_main_reserved_bit(void)
 	while (atomic_get(&num_notifications) < 1) {
 		k_sleep(K_MSEC(10));
 	}
+
+	TEST_PASS_AND_EXIT("GATT client passed");
+}
+
+static atomic_t reads_outstanding;
+
+static uint8_t fill_read_done(struct bt_conn *conn, uint8_t err, struct bt_gatt_read_params *params,
+			      const void *data, uint16_t length)
+{
+	TEST_ASSERT(err == 0U, "Read failed (err %u)", err);
+
+	(void)atomic_dec(&reads_outstanding);
+
+	return BT_GATT_ITER_STOP;
+}
+
+/* Nothing waits for an ATT request on the thread that runs this, so a subscribe here fails at once
+ * when they are used up
+ */
+static uint8_t fill_read_func(struct bt_conn *conn, uint8_t err, struct bt_gatt_read_params *params,
+			      const void *data, uint16_t length)
+{
+	static struct bt_gatt_read_params fill_params[CONFIG_BT_ATT_TX_COUNT];
+	int sub_err;
+
+	TEST_ASSERT(err == 0U, "Read failed (err %u)", err);
+
+	ARRAY_FOR_EACH_PTR(fill_params, fill) {
+		fill->func = fill_read_done;
+		fill->handle_count = 1U;
+		fill->single.handle = chrc_handle;
+
+		if (bt_gatt_read(conn, fill) != 0) {
+			break;
+		}
+
+		(void)atomic_inc(&reads_outstanding);
+	}
+
+	sub_params_short.value_handle = chrc_handle;
+	sub_err = bt_gatt_subscribe(conn, &sub_params_short);
+	TEST_ASSERT(sub_err == -ENOMEM, "Subscribe did not run out of requests (err %d)", sub_err);
+
+	SET_FLAG(flag_read_complete);
+
+	return BT_GATT_ITER_STOP;
+}
+
+/* A CCC discovery that could not start must not get in the way of the next subscribe */
+static void test_main_subscribe_no_mem(void)
+{
+	int err;
+
+	setup();
+
+	gatt_discover(BT_ATT_CHAN_OPT_NONE);
+
+	read_params.func = fill_read_func;
+	read_params.handle_count = 1U;
+	read_params.single.handle = chrc_handle;
+	err = bt_gatt_read(g_conn, &read_params);
+	TEST_ASSERT(err == 0, "Failed to read (err %d)", err);
+	WAIT_FOR_FLAG(flag_read_complete);
+	WAIT_FOR_VAL(reads_outstanding, 0);
+
+	err = bt_gatt_subscribe(g_conn, &sub_params_short);
+	TEST_ASSERT(err == 0, "Failed to subscribe (err %d)", err);
+	WAIT_FOR_FLAG(flag_short_subscribed);
+
+	/* gatt_server_reserved_bit sends one notification */
+	WAIT_FOR_VAL(num_notifications, 1);
 
 	TEST_PASS_AND_EXIT("GATT client passed");
 }
@@ -836,8 +1045,20 @@ static const struct bst_test_instance test_vcs[] = {
 		.test_main_f = test_main_broadcast,
 	},
 	{
+		.test_id = "gatt_client_broadcast_small",
+		.test_main_f = test_main_broadcast_small,
+	},
+	{
+		.test_id = "gatt_client_broadcast_large",
+		.test_main_f = test_main_broadcast_large,
+	},
+	{
 		.test_id = "gatt_client_reserved_bit",
 		.test_main_f = test_main_reserved_bit,
+	},
+	{
+		.test_id = "gatt_client_subscribe_no_mem",
+		.test_main_f = test_main_subscribe_no_mem,
 	},
 	BSTEST_END_MARKER,
 };

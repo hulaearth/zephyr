@@ -112,7 +112,7 @@ config LOG_DICTIONARY_SUPPORT
 config LOG_DOMAIN_NAME_PREFIX
 	bool "Domain name prefix"
 	help
-		Enable support for prefixing the log source with the domain name.
+	  Enable support for prefixing the log source with the domain name.
 
 config LOG_THREAD_ID_PREFIX
 	bool "Thread ID prefix"
@@ -126,11 +126,12 @@ config LOG_CORE_ID_PREFIX
 	help
 	  Enable support for prefixing log message with core/processor ID.
 	  This is useful for multicore systems to identify which CPU core
-	  generated each log message.
+	  generated each log message. On SMP systems, the logical CPU ID is
+	  recorded; on non-SMP systems, the low 8 bits of arch_proc_id() are
+	  used.
 
 config LOG_CUSTOM_FORMAT_SUPPORT
 	bool "Custom format support"
-	default n
 	help
 	  Enable support for custom formatter.
 	  Allows custom format callbacks registering for logging backend.

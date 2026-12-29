@@ -1,6 +1,7 @@
 /*
  * Copyright (c) 2021 BayLibre SAS
  * Written by: Nicolas Pitre
+ * Copyright 2026 Arm Limited and/or its affiliates <open-source-office@arm.com>
  *
  * SPDX-License-Identifier: Apache-2.0
  */
@@ -99,7 +100,7 @@ static inline uint32_t z_arm64_sve_get_vl(void)
 {
 	uint32_t vl;
 
-	__asm__("rdvl %0, #1" : "=r"(vl));
+	__asm__("rdvl %x0, #1" : "=r"(vl));
 	return vl;
 }
 
@@ -272,7 +273,7 @@ static bool simulate_str_q_insn(struct arch_esf *esf)
 		 *
 		 * where 0 <= <n> <= 7 and <pimm> is a 12-bits multiple of 16.
 		 */
-		if ((insn & 0xffc003f8) != 0x3d8003e0) {
+		if ((insn & 0xffc003f8U) != 0x3d8003e0U) {
 			break;
 		}
 

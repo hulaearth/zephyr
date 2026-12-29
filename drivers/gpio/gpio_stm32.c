@@ -31,8 +31,12 @@
 #include <zephyr/drivers/gpio/gpio_utils.h>
 
 #include <zephyr/logging/log.h>
+#include <zephyr/spinlock.h>
 
 LOG_MODULE_REGISTER(stm32, CONFIG_GPIO_LOG_LEVEL);
+
+/* Protects singleton gpio_intc from concurrent access by threads or GPIO ISRs */
+static struct k_spinlock intc_configure_lock;
 
 /**
  * @brief Common GPIO driver for STM32 MCUs.
@@ -306,13 +310,13 @@ static int gpio_stm32_config(const struct device *dev,
 	}
 
 	/* Enable device clock before configuration (requires bank writes) */
-	if ((((flags & GPIO_OUTPUT) != 0) || ((flags & GPIO_INPUT) != 0)) &&
-	    !(data->pin_has_clock_enabled & BIT(pin))) {
+	if (((flags & (GPIO_OUTPUT | GPIO_INPUT)) != 0) &&
+	    !atomic_test_and_set_bit(&data->pin_has_clock_enabled, pin)) {
 		err = pm_device_runtime_get(dev);
 		if (err < 0) {
+			atomic_clear_bit(&data->pin_has_clock_enabled, pin);
 			return err;
 		}
-		data->pin_has_clock_enabled |= BIT(pin);
 	}
 
 	if ((flags & (GPIO_OUTPUT_INIT_HIGH | GPIO_OUTPUT_INIT_LOW)) != 0) {
@@ -361,13 +365,13 @@ static int gpio_stm32_config(const struct device *dev,
 #endif /* CONFIG_STM32_WKUP_PINS */
 
 	/* Decrement GPIO usage count only if pin is now disconnected after being connected */
-	if (((flags & GPIO_OUTPUT) == 0) && ((flags & GPIO_INPUT) == 0) &&
-	    (data->pin_has_clock_enabled & BIT(pin))) {
+	if (((flags & (GPIO_OUTPUT | GPIO_INPUT)) == 0) &&
+	    atomic_test_and_clear_bit(&data->pin_has_clock_enabled, pin)) {
 		err = pm_device_runtime_put(dev);
 		if (err < 0) {
+			atomic_set_bit(&data->pin_has_clock_enabled, pin);
 			return err;
 		}
-		data->pin_has_clock_enabled &= ~BIT(pin);
 	}
 
 	return 0;
@@ -411,7 +415,10 @@ static int gpio_stm32_pin_interrupt_configure(const struct device *dev,
 	const struct gpio_stm32_config *cfg = dev->config;
 	const stm32_gpio_irq_line_t irq_line = stm32_gpio_intc_get_pin_irq_line(cfg->port, pin);
 	uint32_t irq_trigger = 0;
+	k_spinlock_key_t key;
 	int err = 0;
+
+	key = k_spin_lock(&intc_configure_lock);
 
 #ifdef CONFIG_GPIO_ENABLE_DISABLE_INTERRUPT
 	if (mode == GPIO_INT_MODE_DISABLE_ONLY) {
@@ -492,6 +499,7 @@ static int gpio_stm32_pin_interrupt_configure(const struct device *dev,
 #endif /* CONFIG_STM32_WKUP_PINS */
 
 exit:
+	k_spin_unlock(&intc_configure_lock, key);
 	return err;
 }
 

@@ -69,6 +69,7 @@ static uint16_t src_available_contexts = BT_AUDIO_CONTEXT_TYPE_NONE;
 static uint16_t snk_available_contexts = BT_AUDIO_CONTEXT_TYPE_NONE;
 
 static sys_slist_t pacs_cbs = SYS_SLIST_STATIC_INIT(&pacs_cbs);
+static K_MUTEX_DEFINE(pacs_cbs_mutex);
 
 #if defined(CONFIG_BT_PAC_SNK_LOC_WRITEABLE) || defined(CONFIG_BT_PAC_SRC_LOC_WRITEABLE)
 static void pacs_location_changed(struct bt_conn *conn, enum bt_audio_dir dir,
@@ -76,11 +77,15 @@ static void pacs_location_changed(struct bt_conn *conn, enum bt_audio_dir dir,
 {
 	struct bt_pacs_cb *listener, *next;
 
+	bt_audio_mutex_lock_forever(&pacs_cbs_mutex);
+
 	SYS_SLIST_FOR_EACH_CONTAINER_SAFE(&pacs_cbs, listener, next, _node) {
 		if (listener->location != NULL) {
 			listener->location(conn, dir, location);
 		}
 	}
+
+	bt_audio_mutex_unlock(&pacs_cbs_mutex);
 }
 #endif /* CONFIG_BT_PAC_SNK_LOC_WRITEABLE || CONFIG_BT_PAC_SRC_LOC_WRITEABLE */
 
@@ -168,7 +173,7 @@ static void deferred_nfy_work_schedule(k_timeout_t delay)
 }
 
 struct pac_records_build_data {
-	struct bt_pacs_read_rsp *rsp;
+	struct bt_pac_value *rsp;
 	struct net_buf_simple *buf;
 };
 
@@ -1152,6 +1157,7 @@ static int pacs_gatt_notify(struct bt_conn *conn,
 	int err;
 	int max_len;
 	struct bt_gatt_notify_params params;
+	uint16_t max_ntf_size;
 
 	memset(&params, 0, sizeof(params));
 	params.uuid = uuid;
@@ -1181,6 +1187,12 @@ static int pacs_gatt_notify(struct bt_conn *conn,
 	}
 
 	atomic_set_bit(pacs.flags, PACS_FLAG_NOTIFY_RDY);
+	max_ntf_size = bt_att_get_max_notify_size(conn, BT_ATT_CHAN_OPT_NONE);
+
+	params.len = MIN(max_ntf_size, len);
+	if (params.len < len) {
+		LOG_DBG("Sending truncated notification (%u / %u)", params.len, len);
+	}
 
 	err = bt_gatt_notify_cb(conn, &params);
 	if (err != 0) {
@@ -1630,38 +1642,62 @@ int bt_pacs_get_location(enum bt_audio_dir dir, enum bt_audio_location *location
 
 int bt_pacs_register_cb(struct bt_pacs_cb *cb)
 {
+	int ret = 0;
+
 	if (cb == NULL) {
 		LOG_DBG("cb is NULL");
 
 		return -EINVAL;
 	}
+
+	if (pacs_cbs_mutex.owner == k_current_get()) {
+		LOG_DBG("Called from a callback");
+
+		return -EDEADLK;
+	}
+
+	bt_audio_mutex_lock_forever(&pacs_cbs_mutex);
 
 	if (sys_slist_find(&pacs_cbs, &cb->_node, NULL)) {
 		LOG_DBG("cb %p is already registered", cb);
 
-		return -EEXIST;
+		ret = -EEXIST;
+	} else {
+		sys_slist_append(&pacs_cbs, &cb->_node);
 	}
 
-	sys_slist_append(&pacs_cbs, &cb->_node);
+	bt_audio_mutex_unlock(&pacs_cbs_mutex);
 
-	return 0;
+	return ret;
 }
 
 int bt_pacs_unregister_cb(struct bt_pacs_cb *cb)
 {
+	int ret = 0;
+
 	if (cb == NULL) {
 		LOG_DBG("cb is NULL");
 
 		return -EINVAL;
 	}
 
+	if (pacs_cbs_mutex.owner == k_current_get()) {
+		LOG_DBG("Called from a callback");
+
+		return -EDEADLK;
+	}
+
+	bt_audio_mutex_lock_forever(&pacs_cbs_mutex);
+
 	if (!sys_slist_find_and_remove(&pacs_cbs, &cb->_node)) {
 		LOG_DBG("cb %p is not registered", cb);
 
-		return -ENOENT;
+		ret = -ENOENT;
 	}
 
-	return 0;
+	bt_audio_mutex_unlock(&pacs_cbs_mutex);
+
+	return ret;
 }
 
 int bt_pacs_set_available_contexts(enum bt_audio_dir dir, enum bt_audio_context contexts)

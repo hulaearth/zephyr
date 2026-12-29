@@ -147,7 +147,7 @@ manifest:
       groups:
         - fs
     - name: hal_adi
-      revision: 489885cdfa668870f95b00ded1cc56ac52cdf5c4
+      revision: 7635be74a1cf67fae15660daaac1b7809cf4b72e
       path: modules/hal/adi
       groups:
         - hal
@@ -162,33 +162,33 @@ manifest:
       groups:
         - hal
     - name: hal_atmel
-      revision: 8f95c79f2a80427ef446563cc9addefa959e92a9
+      revision: f2c55d9f698d13e00606ebf9b8835bc214b47ca1
       path: modules/hal/atmel
       groups:
         - hal
     - name: hal_bouffalolab
       path: modules/hal/bouffalolab
-      revision: 18c998da7dcf550303bc9b2852602dcb401e21a1
+      revision: 53329d08a8afa9a2c68f095f12b1cd8e3229b845
       groups:
         - hal
     - name: hal_espressif
-      revision: f1839b5c79116cb5225baa2e610ef7920ff1ea34
+      revision: 3f8d0be72efc779ab1991d21b0d366adf9a4200b
       path: modules/hal/espressif
       west-commands: west/west-commands.yml
       groups:
         - hal
     - name: hal_ethos_u
-      revision: 5f0b9d1e17b245aefc308ee0d5a4543833b96b11
+      revision: fe89c4ae74c8551d825d05f4c9364418ac709f26
       path: modules/hal/ethos_u
       groups:
         - hal
     - name: hal_gigadevice
-      revision: 804f92bf5794e403fab89178dcc6d775b9269c0d
+      revision: 0d5f4f06e8119ceab2d001f7abac55e5ea80f4ae
       path: modules/hal/gigadevice
       groups:
         - hal
     - name: hal_infineon
-      revision: eae914ed1ad0b54af28191d13da9b8e98fb5cb2b
+      revision: f55301273877930c8e78fe50d878a8e7ee044c79
       path: modules/hal/infineon
       groups:
         - hal
@@ -198,12 +198,12 @@ manifest:
       groups:
         - hal
     - name: hal_microchip
-      revision: ec9372007f3c15f5994e0c3e6551c86584973a7c
+      revision: bacd1a72e13e37203c6ed4c1ffb2108f5ae00420
       path: modules/hal/microchip
       groups:
         - hal
     - name: hal_nordic
-      revision: a94077e8d5765f84a9aa0615af16565d30aa9a36
+      revision: a2cd08a9cedc3582a421b83610c79d9d92b3348a
       path: modules/hal/nordic
       groups:
         - hal
@@ -213,7 +213,7 @@ manifest:
       groups:
         - hal
     - name: hal_nxp
-      revision: 6e455d96a6209b3720f504c228a0ac1c46065b1f
+      revision: 26b1b5eb19add960c1659940f72f4ed5caf099a9
       path: modules/hal/nxp
       groups:
         - hal
@@ -235,7 +235,7 @@ manifest:
         - hal
     - name: hal_renesas
       path: modules/hal/renesas
-      revision: 445939f67cd06271db07efe1daa3fff8135e161c
+      revision: aff227db7a097034fe4e3d5d48d643a1b72d6462
       groups:
         - hal
     - name: hal_rpi_pico
@@ -249,7 +249,7 @@ manifest:
       groups:
         - hal
     - name: hal_silabs
-      revision: 3402d10d7bbe0f323e018a4142b7ab7d45f9308b
+      revision: e2ee832db174a095f69d978ee65b7809fde39b91
       path: modules/hal/silabs
       groups:
         - hal
@@ -259,12 +259,12 @@ manifest:
       groups:
         - hal
     - name: hal_stm32
-      revision: 2fd0502dd5e02aa3e95a2f01278fdf27e42d7229
+      revision: 33c37c1c6e7c69ab953c1ad9de764b84c27846a2
       path: modules/hal/stm32
       groups:
         - hal
     - name: hal_tdk
-      revision: 4e53fe1a1ea634dd8a13ecda1151a73bc598622f
+      revision: 330218a1f25cd58eab3b81eda7510e73525c2e76
       path: modules/hal/tdk
       groups:
         - hal
@@ -274,7 +274,7 @@ manifest:
       groups:
         - hal
     - name: hal_ti
-      revision: 73657146a795990aec43e8b464619c5dc18db602
+      revision: 5e2cb42ecb5c3dbf8eed8e96b8d52248c5e06797
       path: modules/hal/ti
       groups:
         - hal
@@ -289,13 +289,13 @@ manifest:
       groups:
         - hal
     - name: hal_xtensa
-      revision: 60224c27bed1466287f0246ac04c902b92331c29
+      revision: 1a141d57d7d9e1895c4e397277905a1d46200c7c
       path: modules/hal/xtensa
       groups:
         - hal
     - name: hostap
       path: modules/lib/hostap
-      revision: bd0cf9d3a4cd6214829873d835ea6ffef82a91e0
+      revision: 24ff52376456c47d0747f575d288269936c61d59
     - name: liblc3
       revision: 48bbd3eacd36e99a57317a0a4867002e0b09e183
       path: modules/lib/liblc3
@@ -322,15 +322,15 @@ manifest:
       revision: 874544f2a8a0212a0cc12e5eea51a024fd3d93d1
       path: modules/lib/loramac-node
     - name: lvgl
-      revision: c9ffd4692de246eb911c7ba49b78a331b2c63c74
+      revision: 5d030c2abd872af3f3278ce45074f18f3cdc8880
       path: modules/lib/gui/lvgl
     - name: mbedtls
-      revision: c43f34b93797e81fd0257c30004dcd0ae332ae51
+      revision: d050aa11d42a21906d099d4facbe771fadd14dcb
       path: modules/crypto/mbedtls
       groups:
         - crypto
     - name: mcuboot
-      revision: 725d63c9d5bc1bb572d802e7a768daf504186daf
+      revision: 40b6c74e09550bb62efb197c9fb5a407e6299abf
       path: bootloader/mcuboot
       groups:
         - bootloader
@@ -339,16 +339,11 @@ manifest:
       groups:
         - debug
       revision: 5a9d6055b62edc54566d6d0034d9daec91749b98
-    - name: mldsa-native
-      revision: 3fc19982839305d305071f0de0c540bc9c9bea8a
-      path: modules/crypto/mldsa-native
-      groups:
-        - crypto
     - name: nanopb
-      revision: 0f6d088e777a33dd7b54297f137ef10d745c5da8
+      revision: 2de40e37c89e5bef88f92639e309860f0239ac26
       path: modules/lib/nanopb
     - name: net-tools
-      revision: b3eae79a7546b369b3b8475323b6653c14c89ba8
+      revision: 6b85b1c7d0a8049bd365a5ea515fd47f12092d29
       path: tools/net-tools
       groups:
         - tools
@@ -393,7 +388,7 @@ manifest:
         - testing
         - tee
     - name: tf-psa-crypto
-      revision: 765af96a20a2b408474dcd950372ba9af4d26b62
+      revision: 06810b5a216a48371c9b404653902ac28b32cc0a
       path: modules/crypto/tf-psa-crypto
       groups:
         - crypto
@@ -403,23 +398,23 @@ manifest:
       groups:
         - crypto
     - name: trusted-firmware-a
-      revision: 4d431cbbb451d13359534c63bf67e2d315ca37de
+      revision: 8f1d632d8d1d50fcaf0e9514836e9eeabc6516dd
       path: modules/tee/tf-a/trusted-firmware-a
       groups:
         - tee
     - name: trusted-firmware-m
-      revision: 4e46beb1511b8dad77cd4b95aca3428ae25a7b44
+      revision: 2b86c786386b32328e262212e7d817582f82510e
       path: modules/tee/tf-m/trusted-firmware-m
       groups:
         - tee
     - name: uoscore-uedhoc
-      revision: dc0ab6345450668de3f9597320a48c5a2d409bb6
+      revision: 7098f42a98ff89d6860f8a6e9a92dddbb433c53b
       path: modules/lib/uoscore-uedhoc
     - name: zcbor
-      revision: 9164bd18dcd88ff9d9ef98279501fc1093571017
+      revision: ba7a3b7139e6a3d24513384b58fe8bfd6894f2a8
       path: modules/lib/zcbor
     - name: zephyr-xenlib
-      revision: 8b13d0b709314b7de6cb5877c286d52e71095cc8
+      revision: da54b29abe8997ca6d89c5795f562e805e21e98c
       path: modules/lib/zephyr-xenlib
   # zephyr-keep-sorted-stop
 

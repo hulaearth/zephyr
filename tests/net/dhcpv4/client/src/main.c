@@ -27,6 +27,7 @@ LOG_MODULE_REGISTER(net_test, CONFIG_NET_DHCPV4_LOG_LEVEL);
 #include <zephyr/net/net_if.h>
 #include <zephyr/net/net_mgmt.h>
 #include <zephyr/net/dummy.h>
+#include <zephyr/sys/byteorder.h>
 #include <zephyr/sys/util.h>
 
 #include "ipv4.h"
@@ -369,6 +370,8 @@ static uint8_t init_reboot_request_count;
  * the REQUESTs sent from those states.
  */
 static bool short_lease;
+/* Whether to hand out a lease of LONG_LEASE_TIME without T1 or T2. */
+static bool long_lease;
 static bool drop_requests;
 static bool nak_requests;
 /* The IP source of a NAK and the server identifier it carries. A NULL
@@ -378,6 +381,10 @@ static const struct net_in_addr *nak_src_addr;
 static const struct net_in_addr *nak_server_id;
 static bool no_router_option;
 static bool zero_router_option;
+/* Whether the replies carry a subnet mask of 255.255.255.255, which leaves
+ * the client no other address on the link.
+ */
+static bool host_netmask;
 /* Whether the handler for the leased address going away starts or stops the
  * client, the way an application watching for it might.
  */
@@ -389,6 +396,17 @@ static bool stop_on_addr_del;
 static bool stop_on_addr_add;
 static bool restart_on_addr_add;
 static enum { RENEWAL_ACK, RENEWAL_DROP, RENEWAL_NAK } renewal_reply;
+/* An IPv6-Only Preferred option of v6only_len bytes carrying v6only_value,
+ * put in the offers or the ACKs in place of their POP3 server option.
+ */
+static bool v6only_in_offer;
+static bool v6only_in_ack;
+static uint8_t v6only_len;
+static uint32_t v6only_value;
+/* Times the last DISCOVER and the last REQUEST listed option 108. */
+static uint8_t discover_v6only_listed;
+static uint8_t request_v6only_listed;
+static uint32_t v6only_event_wait;
 
 #define SHORT_LEASE_T1   10
 #define SHORT_LEASE_T2   20
@@ -396,6 +414,16 @@ static enum { RENEWAL_ACK, RENEWAL_DROP, RENEWAL_NAK } renewal_reply;
 /* Long enough to see T2 pass. native_sim fast-forwards idle time. */
 #define SHORT_LEASE_WAIT K_SECONDS(SHORT_LEASE_T2 + 5)
 #define LEASE_EXPIRY_WAIT K_SECONDS(SHORT_LEASE_TIME + 5)
+/* A lease of 2^30 s leaves T1 at 2^29 s, the shortest time whose count of
+ * milliseconds is a multiple of 2^32. T1, T2, the lease and the time between
+ * T1 and T2 all take more than 32 bits in milliseconds.
+ */
+#define LONG_LEASE_TIME (1U << 30)
+#define LONG_LEASE_T1   (LONG_LEASE_TIME / 2U)
+#define LONG_LEASE_T2   (LONG_LEASE_TIME / 8U * 7U)
+#define SEC_TO_MS64(s)  ((int64_t)(s) * MSEC_PER_SEC)
+/* How far from the expected moment a long lease event may fall. */
+#define LONG_LEASE_SLACK_MS 2000
 /* Long enough for the client to retransmit a discover the test swallowed. */
 #define DISCOVER_RETRY_WAIT \
 	K_SECONDS(DHCPV4_INITIAL_RETRY_TIMEOUT + CONFIG_NET_DHCPV4_INITIAL_DELAY_MAX + 2)
@@ -425,6 +453,7 @@ static const struct net_in_addr static_gw = { { { 192, 0, 2, 7 } } };
 #define EVT_DHCP_NAK        BIT(18)
 #define EVT_DHCP_RENEW_REQ  BIT(19)
 #define EVT_DHCP_REBIND_REQ BIT(20)
+#define EVT_DHCP_V6ONLY     BIT(21)
 
 #define EVT_DNS_ALL_DEL (EVT_DNS_SERVER1_DEL | EVT_DNS_SERVER2_DEL | EVT_DNS_SERVER3_DEL)
 
@@ -484,13 +513,23 @@ static void dhcp_test_reset_iface(struct net_if *iface)
 	drop_init_reboot = false;
 	init_reboot_request_count = 0U;
 	short_lease = false;
+	long_lease = false;
 	drop_requests = false;
 	nak_requests = false;
 	nak_src_addr = &server_id_addr;
 	nak_server_id = &server_id_addr;
 	no_router_option = false;
 	zero_router_option = false;
+	host_netmask = false;
 	renewal_reply = RENEWAL_ACK;
+	v6only_in_offer = false;
+	v6only_in_ack = false;
+	v6only_len = sizeof(uint32_t);
+	v6only_value = 0U;
+	discover_v6only_listed = 0U;
+	request_v6only_listed = 0U;
+	v6only_event_wait = 0U;
+	(void)net_dhcpv4_set_ipv6_only_capable(iface, true);
 }
 
 static void dhcpv4_tests_before(void *fixture)
@@ -622,6 +661,51 @@ static int dhcp_patch_option_be32(struct net_pkt *pkt, const unsigned char *msg,
 	return ret;
 }
 
+/* Leave T1 and T2 out of a reply already written to @p pkt and give it a lease
+ * of LONG_LEASE_TIME, so that the client derives T1 and T2 from the lease.
+ */
+static int dhcp_put_long_lease(struct net_pkt *pkt, const unsigned char *msg, size_t len)
+{
+	if (dhcp_hide_option(pkt, msg, len, DHCPV4_OPTIONS_RENEWAL) != 0 ||
+	    dhcp_hide_option(pkt, msg, len, DHCPV4_OPTIONS_REBINDING) != 0) {
+		return -EINVAL;
+	}
+
+	return dhcp_patch_option_be32(pkt, msg, len, DHCPV4_OPTIONS_LEASE_TIME,
+				      LONG_LEASE_TIME);
+}
+
+/* Turn the POP3 server option at the end of a reply already written to @p pkt
+ * into the IPv6-Only Preferred option, padding the bytes it leaves free.
+ */
+static int dhcp_put_v6only_option(struct net_pkt *pkt, const unsigned char *msg, size_t len)
+{
+	int offset = dhcp_option_value_offset(msg, len, OPTION_POP3);
+	uint8_t value[sizeof(uint32_t)];
+	int ret = 0;
+
+	if (offset < 0 || msg[offset - 1] != sizeof(value) || v6only_len > sizeof(value)) {
+		return -ENOENT;
+	}
+
+	sys_put_be32(v6only_value, value);
+	memset(&value[v6only_len], DHCPV4_OPTIONS_PAD, sizeof(value) - v6only_len);
+
+	net_pkt_cursor_init(pkt);
+	net_pkt_set_overwrite(pkt, true);
+
+	if (net_pkt_skip(pkt, NET_IPV4UDPH_LEN + offset - 2) ||
+	    net_pkt_write_u8(pkt, DHCPV4_OPTIONS_IPV6_ONLY_PREFERRED) ||
+	    net_pkt_write_u8(pkt, v6only_len) ||
+	    net_pkt_write(pkt, value, sizeof(value))) {
+		ret = -EINVAL;
+	}
+
+	net_pkt_set_overwrite(pkt, false);
+
+	return ret;
+}
+
 struct net_pkt *prepare_dhcp_offer(struct net_if *iface, uint32_t xid)
 {
 	struct net_pkt *pkt;
@@ -660,6 +744,20 @@ struct net_pkt *prepare_dhcp_offer(struct net_if *iface, uint32_t xid)
 	if (zero_router_option &&
 	    dhcp_patch_option_be32(pkt, offer, sizeof(offer), DHCPV4_OPTIONS_ROUTER,
 				   0U) != 0) {
+		goto fail;
+	}
+
+	if (host_netmask &&
+	    dhcp_patch_option_be32(pkt, offer, sizeof(offer), DHCPV4_OPTIONS_SUBNET_MASK,
+				   UINT32_MAX) != 0) {
+		goto fail;
+	}
+
+	if (v6only_in_offer && dhcp_put_v6only_option(pkt, offer, sizeof(offer)) != 0) {
+		goto fail;
+	}
+
+	if (long_lease && dhcp_put_long_lease(pkt, offer, sizeof(offer)) != 0) {
 		goto fail;
 	}
 
@@ -719,6 +817,16 @@ struct net_pkt *prepare_dhcp_ack(struct net_if *iface, uint32_t xid, bool includ
 		goto fail;
 	}
 
+	if (host_netmask &&
+	    dhcp_patch_option_be32(pkt, reply, reply_len, DHCPV4_OPTIONS_SUBNET_MASK,
+				   UINT32_MAX) != 0) {
+		goto fail;
+	}
+
+	if (v6only_in_ack && dhcp_put_v6only_option(pkt, reply, reply_len) != 0) {
+		goto fail;
+	}
+
 	if (short_lease &&
 	    (dhcp_patch_option_be32(pkt, reply, reply_len, DHCPV4_OPTIONS_RENEWAL,
 				    SHORT_LEASE_T1) != 0 ||
@@ -726,6 +834,10 @@ struct net_pkt *prepare_dhcp_ack(struct net_if *iface, uint32_t xid, bool includ
 				    SHORT_LEASE_T2) != 0 ||
 	     dhcp_patch_option_be32(pkt, reply, reply_len, DHCPV4_OPTIONS_LEASE_TIME,
 				    SHORT_LEASE_TIME) != 0)) {
+		goto fail;
+	}
+
+	if (long_lease && dhcp_put_long_lease(pkt, reply, reply_len) != 0) {
 		goto fail;
 	}
 
@@ -796,6 +908,19 @@ static struct net_pkt *prepare_dhcp_nak(struct net_if *iface, uint32_t xid)
 fail:
 	net_pkt_unref(pkt);
 	return NULL;
+}
+
+static uint8_t dhcp_msg_req_list_count(const struct dhcp_client_msg *msg, uint8_t option)
+{
+	uint8_t count = 0U;
+
+	for (uint8_t i = 0; i < msg->req_options_cnt; i++) {
+		if (msg->req_options[i] == option) {
+			count++;
+		}
+	}
+
+	return count;
 }
 
 static bool dhcp_msg_req_list_contains(const struct dhcp_client_msg *msg, uint8_t option)
@@ -995,6 +1120,11 @@ static int tester_send(const struct device *dev, struct net_pkt *pkt)
 		return -ENODATA;
 	}
 
+	/* Only the DHCP client is under test. */
+	if (net_pkt_family(pkt) != NET_AF_INET) {
+		return 0;
+	}
+
 	if (parse_dhcp_client_message(pkt, &msg) < 0) {
 		return -EINVAL;
 	}
@@ -1004,6 +1134,9 @@ static int tester_send(const struct device *dev, struct net_pkt *pkt)
 			discover_req_included_dns =
 				dhcp_msg_req_list_contains(&msg, OPTION_DNS_SERVER);
 		}
+
+		discover_v6only_listed =
+			dhcp_msg_req_list_count(&msg, DHCPV4_OPTIONS_IPV6_ONLY_PREFERRED);
 
 		if (discovers_seen < ARRAY_SIZE(discover_xids)) {
 			discover_xids[discovers_seen] = msg.xid;
@@ -1027,6 +1160,8 @@ static int tester_send(const struct device *dev, struct net_pkt *pkt)
 		bool nak_reply;
 
 		dns_requested = dhcp_msg_req_list_contains(&msg, OPTION_DNS_SERVER);
+		request_v6only_listed =
+			dhcp_msg_req_list_count(&msg, DHCPV4_OPTIONS_IPV6_ONLY_PREFERRED);
 		is_init_reboot = msg.has_requested_ip && !msg.has_server_id;
 		init_reboot_request_seen |= is_init_reboot;
 		if (is_init_reboot) {
@@ -1131,6 +1266,9 @@ NET_DEVICE_INIT(net_dhcpv4_test, "net_dhcpv4_test",
 static struct net_dhcpv4_option_callback opt_domain_cb;
 static struct net_dhcpv4_option_callback opt_pop3_cb;
 static struct net_dhcpv4_option_callback opt_invalid_cb;
+#endif
+#if defined(CONFIG_NET_DHCPV4_OPTION_CALLBACKS) ||                                                 \
+	defined(CONFIG_NET_DHCPV4_OPTION_CALLBACKS_VENDOR_SPECIFIC)
 static uint8_t buffer[15];
 #endif
 #ifdef CONFIG_NET_DHCPV4_OPTION_CALLBACKS_VENDOR_SPECIFIC
@@ -1225,6 +1363,11 @@ static void receiver_cb(uint64_t nm_event, struct net_if *iface, void *info, siz
 		stop_seq = ++event_seq;
 		k_event_post(&events, EVT_DHCP_STOP);
 		break;
+	case NET_EVENT_IPV4_DHCP_V6ONLY:
+		zassert_equal(info_length, sizeof(v6only_event_wait));
+		memcpy(&v6only_event_wait, info, sizeof(v6only_event_wait));
+		k_event_post(&events, EVT_DHCP_V6ONLY);
+		break;
 	}
 }
 
@@ -1234,7 +1377,7 @@ NET_MGMT_REGISTER_EVENT_HANDLER(dns_cb, NET_EVENT_DNS_SERVER_ADD | NET_EVENT_DNS
 				receiver_cb, NULL);
 NET_MGMT_REGISTER_EVENT_HANDLER(dhcp_cb,
 				NET_EVENT_IPV4_DHCP_START | NET_EVENT_IPV4_DHCP_BOUND |
-					NET_EVENT_IPV4_DHCP_STOP,
+					NET_EVENT_IPV4_DHCP_STOP | NET_EVENT_IPV4_DHCP_V6ONLY,
 				receiver_cb, NULL);
 
 #ifdef CONFIG_NET_DHCPV4_OPTION_CALLBACKS
@@ -1275,6 +1418,11 @@ static void option_pop3_cb(struct net_dhcpv4_option_callback *cb,
 	k_event_post(&events, EVT_OPTION_POP3);
 }
 
+#endif /* CONFIG_NET_DHCPV4_OPTION_CALLBACKS */
+
+#if defined(CONFIG_NET_DHCPV4_OPTION_CALLBACKS) ||                                                 \
+	defined(CONFIG_NET_DHCPV4_OPTION_CALLBACKS_VENDOR_SPECIFIC)
+
 static void option_invalid_cb(struct net_dhcpv4_option_callback *cb,
 			      size_t length,
 			      enum net_dhcpv4_msg_type msg_type,
@@ -1288,6 +1436,8 @@ static void option_invalid_cb(struct net_dhcpv4_option_callback *cb,
 	/* This function should never be called. If it is, the parser took a wrong turn. */
 	zassert_unreachable("Unexpected callback - incorrect parsing of vendor specific options");
 }
+
+#endif
 
 #ifdef CONFIG_NET_DHCPV4_OPTION_CALLBACKS_VENDOR_SPECIFIC
 
@@ -1341,8 +1491,6 @@ static void vendor_specific_empty_cb(struct net_dhcpv4_option_callback *cb,
 }
 
 #endif /* CONFIG_NET_DHCPV4_OPTION_CALLBACKS_VENDOR_SPECIFIC */
-
-#endif /* CONFIG_NET_DHCPV4_OPTION_CALLBACKS */
 
 ZTEST(dhcpv4_tests, test_dhcp)
 {
@@ -1948,6 +2096,116 @@ ZTEST(dhcpv4_tests, test_lease_expiry_drops_lease)
 	net_dhcpv4_stop(iface);
 }
 
+/* Wait for any of @p evts until @p deadline_ms of uptime. */
+static uint32_t wait_until(uint32_t evts, int64_t deadline_ms)
+{
+	int64_t left = deadline_ms - k_uptime_get();
+
+	return k_event_wait(&events, evts, false, K_MSEC(MAX(left, 0)));
+}
+
+/* Whole seconds since @p bound, which a lease of 32-bit seconds never exceeds. */
+static uint32_t lease_age(int64_t bound)
+{
+	return (uint32_t)((k_uptime_get() - bound) / MSEC_PER_SEC);
+}
+
+/* RFC 2132 9.2: the lease is a 32-bit count of seconds. The client has to
+ * keep the RFC 2131 4.4.5 timers however long it is: renew at T1, retransmit
+ * after half the time left to T2, rebind at T2 and give the address up when
+ * the lease ends. Nobody answers the renewals, so the client goes through
+ * all of them on its own.
+ */
+ZTEST(dhcpv4_tests, test_long_lease_timers)
+{
+	const uint32_t any = EVT_DHCP_RENEW_REQ | EVT_DHCP_REBIND_REQ | EVT_ADDR_DEL;
+	struct net_if *iface;
+	int64_t bound;
+	int64_t retransmit;
+	uint32_t evt;
+
+	/* The test waits for the whole lease, about 34 years, so it only runs
+	 * where idle time passes at once.
+	 */
+	Z_TEST_SKIP_IFNDEF(CONFIG_BOARD_NATIVE_SIM);
+	Z_TEST_SKIP_IFDEF(CONFIG_NATIVE_SIM_SLOWDOWN_TO_REAL_TIME);
+
+	iface = net_if_get_first_by_type(&NET_L2_GET_NAME(DUMMY));
+	zassert_not_null(iface, "Interface not available");
+
+	long_lease = true;
+	renewal_reply = RENEWAL_DROP;
+
+	net_dhcpv4_start(iface);
+
+	evt = k_event_wait_all(&events, EVT_DHCP_BOUND | EVT_ADDR_ADD, false, WAIT_TIME);
+	zassert_equal(evt, EVT_DHCP_BOUND | EVT_ADDR_ADD, "Missing DHCP bound %08x", evt);
+	bound = k_uptime_get();
+	zassert_equal(iface->config.dhcpv4.lease_time, LONG_LEASE_TIME,
+		      "Lease of %us, expected %us", iface->config.dhcpv4.lease_time,
+		      LONG_LEASE_TIME);
+
+	evt = wait_until(any, bound + SEC_TO_MS64(LONG_LEASE_T1) - LONG_LEASE_SLACK_MS);
+	zassert_equal(evt, 0U, "Client acted %us into the lease, before T1 %08x",
+		      lease_age(bound), evt);
+
+	evt = wait_until(EVT_DHCP_RENEW_REQ,
+			 bound + SEC_TO_MS64(LONG_LEASE_T1) + LONG_LEASE_SLACK_MS);
+	zassert_equal(evt, EVT_DHCP_RENEW_REQ, "Client did not renew at T1");
+	zassert_equal(iface->config.dhcpv4.state, NET_DHCPV4_RENEWING,
+		      "Client in state %s at T1",
+		      net_dhcpv4_state_name(iface->config.dhcpv4.state));
+
+	/* The client's work also runs whenever the timer of another interface
+	 * is due, so the deadline the client keeps has to be right as well as
+	 * the time the work next runs. Both count from the start of the lease.
+	 */
+	zexpect_within(iface->config.dhcpv4.request_time,
+		       LONG_LEASE_T1 + (LONG_LEASE_T2 - LONG_LEASE_T1) / 2U, 1U,
+		       "Retransmission due %us into the lease, expected %us",
+		       iface->config.dhcpv4.request_time,
+		       LONG_LEASE_T1 + (LONG_LEASE_T2 - LONG_LEASE_T1) / 2U);
+
+	retransmit = k_uptime_get() + SEC_TO_MS64((LONG_LEASE_T2 - LONG_LEASE_T1) / 2U);
+	k_event_set(&events, 0U);
+
+	evt = wait_until(any, retransmit - LONG_LEASE_SLACK_MS);
+	zassert_equal(evt, 0U,
+		      "Client acted %us into the lease, before half the time to T2 %08x",
+		      lease_age(bound), evt);
+
+	evt = wait_until(EVT_DHCP_RENEW_REQ, retransmit + LONG_LEASE_SLACK_MS);
+	zassert_equal(evt, EVT_DHCP_RENEW_REQ,
+		      "Client did not retransmit after half the time to T2");
+
+	k_event_set(&events, 0U);
+
+	evt = wait_until(EVT_DHCP_REBIND_REQ | EVT_ADDR_DEL,
+			 bound + SEC_TO_MS64(LONG_LEASE_T2) - LONG_LEASE_SLACK_MS);
+	zassert_equal(evt, 0U, "Client acted %us into the lease, before T2 %08x",
+		      lease_age(bound), evt);
+
+	evt = wait_until(EVT_DHCP_REBIND_REQ,
+			 bound + SEC_TO_MS64(LONG_LEASE_T2) + LONG_LEASE_SLACK_MS);
+	zassert_equal(evt, EVT_DHCP_REBIND_REQ, "Client did not rebind at T2");
+	zassert_equal(iface->config.dhcpv4.state, NET_DHCPV4_REBINDING,
+		      "Client in state %s at T2",
+		      net_dhcpv4_state_name(iface->config.dhcpv4.state));
+
+	k_event_set(&events, 0U);
+
+	evt = wait_until(EVT_ADDR_DEL,
+			 bound + SEC_TO_MS64(LONG_LEASE_TIME) - LONG_LEASE_SLACK_MS);
+	zassert_equal(evt, 0U, "Address gone %us into the lease, before it ended",
+		      lease_age(bound));
+
+	evt = wait_until(EVT_ADDR_DEL,
+			 bound + SEC_TO_MS64(LONG_LEASE_TIME) + LONG_LEASE_SLACK_MS);
+	zassert_equal(evt, EVT_ADDR_DEL, "Address kept after the lease ended");
+
+	net_dhcpv4_stop(iface);
+}
+
 /* An offer configures the interface before any lease is granted, so stopping
  * the client short of one still has to take it all back.
  */
@@ -2166,6 +2424,48 @@ ZTEST(dhcpv4_tests, test_router_option_naming_no_router_keeps_the_gateway)
 
 	zassert_equal(net_if_ipv4_get_gw(iface).s_addr, static_gw.s_addr,
 		      "Stopping cleared a gateway the client never set");
+}
+
+/* A server that wants a host off IPv4 without leaving it to retry forever
+ * leases it an address with a 255.255.255.255 subnet mask and no router.
+ * The host then has no other address on the link and no way off it.
+ */
+ZTEST(dhcpv4_tests, test_host_netmask_without_router)
+{
+	const struct net_in_addr neighbor = { { { 10, 237, 72, 1 } } };
+	struct net_in_addr netmask;
+	struct net_if *iface;
+	uint32_t evt;
+
+	iface = net_if_get_first_by_type(&NET_L2_GET_NAME(DUMMY));
+	zassert_not_null(iface, "Interface not available");
+
+	host_netmask = true;
+	no_router_option = true;
+
+	net_dhcpv4_start(iface);
+
+	evt = k_event_wait_all(&events, EVT_DHCP_BOUND | EVT_ADDR_ADD, false, WAIT_TIME);
+	zassert_equal(evt, EVT_DHCP_BOUND | EVT_ADDR_ADD, "Missing DHCP bound %08x", evt);
+
+	netmask = net_if_ipv4_get_netmask_by_addr(iface, &leased_addr);
+	zexpect_equal(netmask.s_addr, NET_INADDR_BROADCAST,
+		      "Lease netmask is %s, not 255.255.255.255",
+		      net_sprint_ipv4_addr(&netmask));
+	zexpect_equal(net_if_ipv4_get_gw(iface).s_addr, NET_INADDR_ANY,
+		      "A lease without a router installed a gateway");
+	zexpect_true(net_if_ipv4_addr_mask_cmp(iface, &leased_addr),
+		     "The leased address is not on its own subnet");
+	zexpect_false(net_if_ipv4_addr_mask_cmp(iface, &neighbor),
+		      "%s is on-link under a 255.255.255.255 netmask",
+		      net_sprint_ipv4_addr(&neighbor));
+	/* A /32 subnet has no broadcast address. Worked out as the address
+	 * OR ~netmask, it would be the leased address itself.
+	 */
+	zexpect_false(net_if_ipv4_is_addr_bcast(iface, &leased_addr),
+		      "The leased address is taken for a broadcast address");
+
+	net_dhcpv4_stop(iface);
 }
 
 /* A reply for the exchange the client was running when it was stopped
@@ -2625,5 +2925,473 @@ ZTEST(dhcpv4_tests, test_acd_conflict_on_the_lease_starts_over)
 
 	net_dhcpv4_stop(iface);
 }
+
+/* RFC 8925 3.2: an offer with the IPv6-Only Preferred option the client
+ * asked for leaves the offered address unrequested and the client off
+ * DHCPv4 for the time the server gives.
+ */
+static void start_into_v6only_wait(struct net_if *iface, uint32_t value)
+{
+	uint32_t evt;
+
+	v6only_in_offer = true;
+	v6only_value = value;
+
+	net_dhcpv4_start(iface);
+
+	evt = k_event_wait(&events, EVT_DHCP_V6ONLY, false, WAIT_TIME);
+	zassert_equal(evt, EVT_DHCP_V6ONLY, "Offer with option 108 did not stop the client %08x",
+		      evt);
+	zassert_equal(iface->config.dhcpv4.state, NET_DHCPV4_V6ONLY_WAIT,
+		      "Client in state %s after an offer with option 108",
+		      net_dhcpv4_state_name(iface->config.dhcpv4.state));
+}
+
+ZTEST(dhcpv4_tests, test_v6only_offer_stops_ipv4)
+{
+	struct net_if *iface;
+	uint32_t evt;
+
+	Z_TEST_SKIP_IFNDEF(CONFIG_NET_DHCPV4_OPTION_IPV6_ONLY_PREFERRED);
+
+	iface = net_if_get_first_by_type(&NET_L2_GET_NAME(DUMMY));
+	zassert_not_null(iface, "Interface not available");
+
+	start_into_v6only_wait(iface, 1800U);
+
+	zexpect_equal(discover_v6only_listed, 1U, "DISCOVER listed option 108 %u times",
+		      discover_v6only_listed);
+	zexpect_equal(v6only_event_wait, 1800U, "Event gave a wait of %us", v6only_event_wait);
+
+	/* The test server counts a REQUEST as an ACK sent. */
+	evt = k_event_wait(&events,
+			   EVT_DHCP_ACK | EVT_DHCP_BOUND | EVT_ADDR_ADD | EVT_DNS_SERVER1_ADD,
+			   false, K_SECONDS(2));
+	zexpect_equal(evt, 0U, "Client went on with the offer %08x", evt);
+	zexpect_equal(net_if_ipv4_get_gw(iface).s_addr, NET_INADDR_ANY,
+		      "The offer set the gateway");
+	zexpect_equal(iface->config.dhcpv4.requested_ip.s_addr, NET_INADDR_ANY,
+		      "Client kept an address to request");
+
+	/* A late offer of the same exchange does not wake the client. */
+	check_unexpected_reply(iface, offer_xid, NET_DHCPV4_MSG_TYPE_OFFER, true);
+
+	net_dhcpv4_stop(iface);
+}
+
+/* RFC 8925 3.2 and 3.4: a wait shorter than MIN_V6ONLY_WAIT is raised to it,
+ * and one longer than the client's timers can count is cut to what they can.
+ */
+ZTEST(dhcpv4_tests, test_v6only_wait_is_limited)
+{
+	static const struct {
+		uint32_t offered;
+		uint32_t expected;
+	} cases[] = {
+		{ 0U, 300U },
+		{ 299U, 300U },
+		{ 300U, 300U },
+		{ 301U, 301U },
+		{ DHCPV4_MAX_V6ONLY_WAIT, DHCPV4_MAX_V6ONLY_WAIT },
+		{ DHCPV4_MAX_V6ONLY_WAIT + 1U, DHCPV4_MAX_V6ONLY_WAIT },
+		{ UINT32_MAX, DHCPV4_MAX_V6ONLY_WAIT },
+	};
+	struct net_if *iface;
+
+	Z_TEST_SKIP_IFNDEF(CONFIG_NET_DHCPV4_OPTION_IPV6_ONLY_PREFERRED);
+
+	iface = net_if_get_first_by_type(&NET_L2_GET_NAME(DUMMY));
+	zassert_not_null(iface, "Interface not available");
+
+	for (size_t i = 0; i < ARRAY_SIZE(cases); i++) {
+		start_into_v6only_wait(iface, cases[i].offered);
+
+		zexpect_equal(v6only_event_wait, cases[i].expected,
+			      "Offered %us, event gave %us, expected %us", cases[i].offered,
+			      v6only_event_wait, cases[i].expected);
+		zexpect_equal(iface->config.dhcpv4.request_time, cases[i].expected,
+			      "Offered %us, client waits %us, expected %us", cases[i].offered,
+			      iface->config.dhcpv4.request_time, cases[i].expected);
+
+		dhcp_test_reset_iface(iface);
+	}
+}
+
+/* A wait longer than the client's timers can count in milliseconds must
+ * not come out as a shorter one, or as none at all.
+ */
+ZTEST(dhcpv4_tests, test_v6only_long_wait_does_not_end_early)
+{
+	static const uint32_t offered[] = { 4294968U, BIT(29), UINT32_MAX };
+	struct net_if *iface;
+
+	Z_TEST_SKIP_IFNDEF(CONFIG_NET_DHCPV4_OPTION_IPV6_ONLY_PREFERRED);
+
+	iface = net_if_get_first_by_type(&NET_L2_GET_NAME(DUMMY));
+	zassert_not_null(iface, "Interface not available");
+
+	for (size_t i = 0; i < ARRAY_SIZE(offered); i++) {
+		start_into_v6only_wait(iface, offered[i]);
+
+		k_sleep(K_SECONDS(10));
+
+		zexpect_equal(discovers_seen, 1, "Offered %us, client sent %d DISCOVERs in 10s",
+			      offered[i], discovers_seen);
+		zexpect_equal(iface->config.dhcpv4.state, NET_DHCPV4_V6ONLY_WAIT,
+			      "Offered %us, client in state %s after 10s", offered[i],
+			      net_dhcpv4_state_name(iface->config.dhcpv4.state));
+
+		dhcp_test_reset_iface(iface);
+	}
+}
+
+/* RFC 8925 3.1: an option of the wrong length is ignored, and the rest of
+ * the offer is not.
+ */
+ZTEST(dhcpv4_tests, test_v6only_bad_length_is_ignored)
+{
+	struct net_if *iface;
+	uint32_t evt;
+
+	Z_TEST_SKIP_IFNDEF(CONFIG_NET_DHCPV4_OPTION_IPV6_ONLY_PREFERRED);
+
+	iface = net_if_get_first_by_type(&NET_L2_GET_NAME(DUMMY));
+	zassert_not_null(iface, "Interface not available");
+
+	v6only_in_offer = true;
+	v6only_len = 3U;
+	v6only_value = 1800U;
+
+	net_dhcpv4_start(iface);
+
+	evt = k_event_wait_all(&events, EVT_DHCP_BOUND | EVT_ADDR_ADD, false, WAIT_TIME);
+	zexpect_equal(evt, EVT_DHCP_BOUND | EVT_ADDR_ADD,
+		      "Offer with a 3 byte option 108 was not taken %08x", evt);
+	zexpect_false(k_event_test(&events, EVT_DHCP_V6ONLY),
+		      "A 3 byte option 108 stopped the client");
+
+	net_dhcpv4_stop(iface);
+}
+
+/* RFC 8925 3.2: an interface that needs IPv4 neither asks for the option nor
+ * acts on it.
+ */
+ZTEST(dhcpv4_tests, test_v6only_ignored_when_not_capable)
+{
+	struct net_if *iface;
+	uint32_t evt;
+
+	Z_TEST_SKIP_IFNDEF(CONFIG_NET_DHCPV4_OPTION_IPV6_ONLY_PREFERRED);
+
+	iface = net_if_get_first_by_type(&NET_L2_GET_NAME(DUMMY));
+	zassert_not_null(iface, "Interface not available");
+
+	zassert_ok(net_dhcpv4_set_ipv6_only_capable(iface, false));
+
+	v6only_in_offer = true;
+	v6only_in_ack = true;
+	v6only_value = 1800U;
+
+	net_dhcpv4_start(iface);
+
+	evt = k_event_wait_all(&events, EVT_DHCP_BOUND | EVT_ADDR_ADD, false, WAIT_TIME);
+	zexpect_equal(evt, EVT_DHCP_BOUND | EVT_ADDR_ADD,
+		      "An interface needing IPv4 did not bind %08x", evt);
+	zexpect_false(k_event_test(&events, EVT_DHCP_V6ONLY),
+		      "Option 108 stopped an interface needing IPv4");
+	zexpect_equal(discover_v6only_listed, 0U, "DISCOVER listed option 108");
+	zexpect_equal(request_v6only_listed, 0U, "REQUEST listed option 108");
+
+	net_dhcpv4_stop(iface);
+}
+
+/* RFC 8925 3.2: an interface that stops being IPv6-only capable needs IPv4
+ * again, so it does not sit out the rest of a wait.
+ */
+ZTEST(dhcpv4_tests, test_v6only_wait_ends_when_not_capable)
+{
+	struct net_if *iface;
+	uint32_t evt;
+
+	Z_TEST_SKIP_IFNDEF(CONFIG_NET_DHCPV4_OPTION_IPV6_ONLY_PREFERRED);
+
+	iface = net_if_get_first_by_type(&NET_L2_GET_NAME(DUMMY));
+	zassert_not_null(iface, "Interface not available");
+
+	start_into_v6only_wait(iface, 1800U);
+
+	k_event_set(&events, 0U);
+
+	zassert_ok(net_dhcpv4_set_ipv6_only_capable(iface, false));
+
+	evt = k_event_wait_all(&events, EVT_DHCP_BOUND | EVT_ADDR_ADD, false, WAIT_TIME);
+	zexpect_equal(evt, EVT_DHCP_BOUND | EVT_ADDR_ADD,
+		      "Client in state %s after the interface needed IPv4 %08x",
+		      net_dhcpv4_state_name(iface->config.dhcpv4.state), evt);
+	zexpect_equal(discovers_seen, 2, "Client sent %d DISCOVERs", discovers_seen);
+	zexpect_equal(discover_v6only_listed, 0U, "DISCOVER listed option 108");
+	zexpect_false(k_event_test(&events, EVT_DHCP_V6ONLY),
+		      "Option 108 stopped an interface needing IPv4");
+
+	net_dhcpv4_stop(iface);
+}
+
+/* RFC 8925 3.2: an offer to a DISCOVER that listed option 108 is taken like
+ * any other when it arrives after the interface stopped being IPv6-only
+ * capable.
+ */
+ZTEST(dhcpv4_tests, test_v6only_late_offer_ignored_when_not_capable)
+{
+	struct net_if *iface;
+	struct net_pkt *pkt;
+	uint32_t evt;
+
+	Z_TEST_SKIP_IFNDEF(CONFIG_NET_DHCPV4_OPTION_IPV6_ONLY_PREFERRED);
+
+	iface = net_if_get_first_by_type(&NET_L2_GET_NAME(DUMMY));
+	zassert_not_null(iface, "Interface not available");
+
+	v6only_in_offer = true;
+	v6only_value = 1800U;
+
+	/* Swallow the DISCOVER, so that its offer arrives only once the
+	 * interface needs IPv4, and before the DISCOVER is sent again.
+	 */
+	discovers_to_drop = 1;
+
+	net_dhcpv4_start(iface);
+
+	k_sleep(WAIT_TIME);
+	zassert_equal(discovers_seen, 1, "Client sent %d DISCOVERs", discovers_seen);
+	zassert_equal(discover_v6only_listed, 1U, "DISCOVER did not list option 108");
+
+	zassert_ok(net_dhcpv4_set_ipv6_only_capable(iface, false));
+
+	pkt = prepare_dhcp_offer(iface, iface->config.dhcpv4.xid);
+	zassert_not_null(pkt, "Failed to build the late offer");
+	zassert_ok(net_recv_data(iface, pkt), "Failed to deliver the late offer");
+
+	evt = k_event_wait_all(&events, EVT_DHCP_BOUND | EVT_ADDR_ADD, false, WAIT_TIME);
+	zexpect_equal(evt, EVT_DHCP_BOUND | EVT_ADDR_ADD,
+		      "Client in state %s after the late offer %08x",
+		      net_dhcpv4_state_name(iface->config.dhcpv4.state), evt);
+	zexpect_equal(discovers_seen, 1, "Client sent %d DISCOVERs", discovers_seen);
+	zexpect_equal(request_v6only_listed, 0U, "REQUEST listed option 108");
+	zexpect_false(k_event_test(&events, EVT_DHCP_V6ONLY),
+		      "Option 108 stopped an interface needing IPv4");
+
+	net_dhcpv4_stop(iface);
+}
+
+/* RFC 8925 3.2: DHCPREQUEST lists the option too, after an offer without it
+ * and when renewing, and an ACK with it in any state but INIT-REBOOT leaves
+ * the client on the address it was given.
+ */
+ZTEST(dhcpv4_tests, test_v6only_ack_keeps_the_lease)
+{
+	struct net_if *iface;
+	uint32_t evt;
+
+	Z_TEST_SKIP_IFNDEF(CONFIG_NET_DHCPV4_OPTION_IPV6_ONLY_PREFERRED);
+
+	iface = net_if_get_first_by_type(&NET_L2_GET_NAME(DUMMY));
+	zassert_not_null(iface, "Interface not available");
+
+	v6only_in_ack = true;
+	v6only_value = 1800U;
+
+	bind_with_short_lease(iface);
+
+	zexpect_equal(discover_v6only_listed, 1U, "DISCOVER listed option 108 %u times",
+		      discover_v6only_listed);
+	zexpect_equal(request_v6only_listed, 1U, "REQUEST listed option 108 %u times",
+		      request_v6only_listed);
+
+	k_event_set(&events, 0U);
+	request_v6only_listed = 0U;
+
+	evt = k_event_wait_all(&events, EVT_DHCP_RENEW_REQ | EVT_DHCP_ACK | EVT_DHCP_BOUND,
+			       false, SHORT_LEASE_WAIT);
+	zexpect_equal(evt, EVT_DHCP_RENEW_REQ | EVT_DHCP_ACK | EVT_DHCP_BOUND,
+		      "The renewal at T1 was not answered %08x", evt);
+	zexpect_equal(request_v6only_listed, 1U, "Renewal listed option 108 %u times",
+		      request_v6only_listed);
+	zexpect_false(k_event_test(&events, EVT_DHCP_V6ONLY),
+		      "An ACK with option 108 stopped a bound client");
+	zexpect_equal(iface->config.dhcpv4.state, NET_DHCPV4_BOUND,
+		      "Client in state %s after a renewal",
+		      net_dhcpv4_state_name(iface->config.dhcpv4.state));
+	zexpect_not_null(net_if_ipv4_addr_lookup_by_iface(iface, &leased_addr),
+			 "An ACK with option 108 took the address away");
+
+	net_dhcpv4_stop(iface);
+}
+
+/* RFC 8925 3.2: in INIT-REBOOT, an ACK with the option sends the client off
+ * IPv4 instead of confirming the remembered address.
+ */
+ZTEST(dhcpv4_tests, test_v6only_init_reboot_ack_stops_ipv4)
+{
+	struct net_if *iface;
+	uint32_t evt;
+
+	Z_TEST_SKIP_IFNDEF(CONFIG_NET_DHCPV4_OPTION_IPV6_ONLY_PREFERRED);
+	Z_TEST_SKIP_IFNDEF(CONFIG_NET_DHCPV4_INIT_REBOOT);
+
+	iface = net_if_get_first_by_type(&NET_L2_GET_NAME(DUMMY));
+	zassert_not_null(iface, "Interface not available");
+
+	zassert_ok(net_dhcpv4_set_reboot_hint(iface, &leased_addr));
+	v6only_in_ack = true;
+	v6only_value = 1800U;
+
+	net_dhcpv4_start(iface);
+
+	evt = k_event_wait(&events, EVT_DHCP_V6ONLY, false, WAIT_TIME);
+	zassert_equal(evt, EVT_DHCP_V6ONLY,
+		      "INIT-REBOOT ACK with option 108 did not stop the client %08x", evt);
+	zexpect_true(init_reboot_request_seen, "INIT-REBOOT REQUEST was not sent");
+	zexpect_equal(request_v6only_listed, 1U, "INIT-REBOOT REQUEST listed option 108 %u times",
+		      request_v6only_listed);
+	zexpect_equal(iface->config.dhcpv4.state, NET_DHCPV4_V6ONLY_WAIT,
+		      "Client in state %s after the ACK",
+		      net_dhcpv4_state_name(iface->config.dhcpv4.state));
+
+	evt = k_event_wait(&events, EVT_DHCP_BOUND | EVT_ADDR_ADD | EVT_DNS_SERVER1_ADD, false,
+			   K_SECONDS(2));
+	zexpect_equal(evt, 0U, "Client used the remembered address %08x", evt);
+	zexpect_is_null(net_if_ipv4_addr_lookup_by_iface(iface, &leased_addr),
+			"Remembered address put on the interface");
+	zexpect_equal(net_if_ipv4_get_gw(iface).s_addr, NET_INADDR_ANY,
+		      "The ACK set the gateway");
+	zexpect_equal(iface->config.dhcpv4.requested_ip.s_addr, NET_INADDR_ANY,
+		      "Client kept the remembered address");
+
+	net_dhcpv4_stop(iface);
+}
+
+/* RFC 8925 3.2: the wait lasts V6ONLY_WAIT seconds or until a network
+ * attachment event, whichever happens first.
+ */
+ZTEST(dhcpv4_tests, test_v6only_wait_ends_when_it_expires)
+{
+	struct net_if *iface;
+	uint32_t evt;
+
+	Z_TEST_SKIP_IFNDEF(CONFIG_NET_DHCPV4_OPTION_IPV6_ONLY_PREFERRED);
+
+	iface = net_if_get_first_by_type(&NET_L2_GET_NAME(DUMMY));
+	zassert_not_null(iface, "Interface not available");
+
+	start_into_v6only_wait(iface, 0U);
+
+	v6only_in_offer = false;
+	k_event_set(&events, 0U);
+
+	evt = k_event_wait(&events, EVT_DHCP_OFFER, false, K_SECONDS(DHCPV4_MIN_V6ONLY_WAIT - 10));
+	zexpect_equal(evt, 0U, "Client sent a DISCOVER before the wait was over");
+
+	check_bound_again(iface, "the wait", K_SECONDS(20));
+
+	net_dhcpv4_stop(iface);
+}
+
+ZTEST(dhcpv4_tests, test_v6only_wait_ends_when_the_interface_comes_up)
+{
+	struct net_if *iface;
+
+	Z_TEST_SKIP_IFNDEF(CONFIG_NET_DHCPV4_OPTION_IPV6_ONLY_PREFERRED);
+	Z_TEST_SKIP_IFNDEF(CONFIG_NET_DHCPV4_RESTART_ON_IF_UP);
+
+	iface = net_if_get_first_by_type(&NET_L2_GET_NAME(DUMMY));
+	zassert_not_null(iface, "Interface not available");
+
+	start_into_v6only_wait(iface, 1800U);
+
+	v6only_in_offer = false;
+	k_event_set(&events, 0U);
+
+	zassert_ok(net_if_down(iface));
+	zassert_ok(net_if_up(iface));
+
+	check_bound_again(iface, "the interface came up", WAIT_TIME);
+
+	net_dhcpv4_stop(iface);
+}
+
+ZTEST(dhcpv4_tests, test_v6only_wait_ends_on_restart)
+{
+	struct net_if *iface;
+
+	Z_TEST_SKIP_IFNDEF(CONFIG_NET_DHCPV4_OPTION_IPV6_ONLY_PREFERRED);
+
+	iface = net_if_get_first_by_type(&NET_L2_GET_NAME(DUMMY));
+	zassert_not_null(iface, "Interface not available");
+
+	start_into_v6only_wait(iface, 1800U);
+
+	v6only_in_offer = false;
+	k_event_set(&events, 0U);
+
+	net_dhcpv4_restart(iface);
+
+	check_bound_again(iface, "a restart", WAIT_TIME);
+
+	net_dhcpv4_stop(iface);
+}
+
+#if defined(CONFIG_NET_DHCPV4_OPTION_CALLBACKS)
+static void option_v6only_cb(struct net_dhcpv4_option_callback *cb, size_t length,
+			     enum net_dhcpv4_msg_type msg_type, struct net_if *iface)
+{
+	ARG_UNUSED(cb);
+	ARG_UNUSED(length);
+	ARG_UNUSED(msg_type);
+	ARG_UNUSED(iface);
+}
+
+/* RFC 8925 3.2: an option callback for 108 does not put it in the list on an
+ * interface that needs IPv4, nor twice on one that does not.
+ */
+ZTEST(dhcpv4_tests, test_v6only_option_callback_does_not_list_it)
+{
+	static struct net_dhcpv4_option_callback opt_v6only_cb;
+	static uint8_t v6only_buf[sizeof(uint32_t)];
+	struct net_if *iface;
+	uint32_t evt;
+
+	Z_TEST_SKIP_IFNDEF(CONFIG_NET_DHCPV4_OPTION_IPV6_ONLY_PREFERRED);
+
+	iface = net_if_get_first_by_type(&NET_L2_GET_NAME(DUMMY));
+	zassert_not_null(iface, "Interface not available");
+
+	net_dhcpv4_init_option_callback(&opt_v6only_cb, option_v6only_cb,
+					DHCPV4_OPTIONS_IPV6_ONLY_PREFERRED, v6only_buf,
+					sizeof(v6only_buf));
+	zassert_ok(net_dhcpv4_add_option_callback(&opt_v6only_cb));
+
+	zassert_ok(net_dhcpv4_set_ipv6_only_capable(iface, false));
+	net_dhcpv4_start(iface);
+	evt = k_event_wait(&events, EVT_DHCP_BOUND, false, WAIT_TIME);
+	zexpect_equal(evt, EVT_DHCP_BOUND, "Missing DHCP bound %08x", evt);
+	zexpect_equal(discover_v6only_listed, 0U, "DISCOVER listed option 108 %u times",
+		      discover_v6only_listed);
+	zexpect_equal(request_v6only_listed, 0U, "REQUEST listed option 108 %u times",
+		      request_v6only_listed);
+
+	dhcp_test_reset_iface(iface);
+
+	net_dhcpv4_start(iface);
+	evt = k_event_wait(&events, EVT_DHCP_BOUND, false, WAIT_TIME);
+	zexpect_equal(evt, EVT_DHCP_BOUND, "Missing DHCP bound %08x", evt);
+	zexpect_equal(discover_v6only_listed, 1U, "DISCOVER listed option 108 %u times",
+		      discover_v6only_listed);
+	zexpect_equal(request_v6only_listed, 1U, "REQUEST listed option 108 %u times",
+		      request_v6only_listed);
+
+	zassert_ok(net_dhcpv4_remove_option_callback(&opt_v6only_cb));
+	net_dhcpv4_stop(iface);
+}
+#endif /* CONFIG_NET_DHCPV4_OPTION_CALLBACKS */
 
 ZTEST_SUITE(dhcpv4_tests, NULL, NULL, dhcpv4_tests_before, NULL, NULL);

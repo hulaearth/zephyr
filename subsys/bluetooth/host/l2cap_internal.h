@@ -97,6 +97,10 @@ struct bt_l2cap_le_conn_req {
 	uint16_t credits;
 } __packed;
 
+/* The smallest MTU and MPS of an LE credit-based channel (Core 7.0 Vol 3 Part A 4.22) */
+#define BT_L2CAP_LE_MIN_MTU             23U
+#define BT_L2CAP_LE_MIN_MPS             23U
+
 /* valid results in conn response on LE */
 #define BT_L2CAP_LE_SUCCESS             0x0000
 #define BT_L2CAP_LE_ERR_PSM_NOT_SUPP    0x0002
@@ -109,6 +113,11 @@ struct bt_l2cap_le_conn_req {
 #define BT_L2CAP_LE_ERR_SCID_IN_USE     0x000A
 #define BT_L2CAP_LE_ERR_UNACCEPT_PARAMS 0x000B
 #define BT_L2CAP_LE_ERR_INVALID_PARAMS  0x000C
+/* MIC length too short: 0x000C in L2CAP_LE_CREDIT_BASED_CONNECTION_RSP and 0x0010 in
+ * L2CAP_CREDIT_BASED_CONNECTION_RSP, where 0x000C is BT_L2CAP_LE_ERR_INVALID_PARAMS.
+ */
+#define BT_L2CAP_LE_ERR_MIC_LEN         0x000C
+#define BT_L2CAP_ECRED_ERR_MIC_LEN      0x0010
 
 #define BT_L2CAP_LE_CONN_RSP            0x15
 struct bt_l2cap_le_conn_rsp {
@@ -232,6 +241,20 @@ struct bt_l2cap_ecred_cb {
 
 /* Register callbacks for Enhanced Credit based Flow Control */
 void bt_l2cap_register_ecred_cb(const struct bt_l2cap_ecred_cb *cb);
+
+/* Allocate an Enhanced Credit Based Connection Request for up to @p channels
+ * channels. This waits for a buffer as long as bt_l2cap_ecred_chan_connect()
+ * does.
+ */
+struct net_buf *bt_l2cap_ecred_conn_req_alloc(size_t channels);
+
+/* bt_l2cap_ecred_chan_connect() with a request from
+ * bt_l2cap_ecred_conn_req_alloc(), for a caller that holds the host lock.
+ * This does not wait. The request is consumed also on failure, in which case
+ * none of the channels is added to the connection.
+ */
+int bt_l2cap_ecred_chan_connect_req(struct bt_conn *conn, struct bt_l2cap_chan **chan, uint16_t psm,
+				    struct net_buf *buf);
 
 /* Pull data from the L2CAP layer */
 struct net_buf *l2cap_data_pull(struct bt_conn *conn,

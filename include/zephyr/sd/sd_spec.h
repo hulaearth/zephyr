@@ -513,7 +513,6 @@ enum sd_driver_strength {
  */
 struct sd_switch_caps {
 	enum hs_max_data_rate hs_max_dtr;
-	enum uhs_max_data_rate uhs_max_dtr;
 	enum sd_bus_speed bus_speed;
 	enum sd_driver_type sd_drv_type;
 	enum sd_current_limit sd_current_limit;
@@ -982,6 +981,8 @@ enum sdio_cccr_flags {
 	SDIO_SUPPORT_DDR50 = BIT(3),
 	SDIO_SUPPORT_4BIT_LS_BUS = BIT(4),
 	SDIO_SUPPORT_MULTIBLOCK = BIT(5),
+	/** Low speed card (LSC) */
+	SDIO_LOW_SPEED_CARD = BIT(6),
 };
 
 /**

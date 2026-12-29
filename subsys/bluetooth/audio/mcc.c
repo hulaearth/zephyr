@@ -1609,7 +1609,7 @@ static int do_subscribe(struct mcs_instance_t *mcs_inst, struct bt_conn *conn,
 	sub_params->disc_params = &mcs_inst->discover_params;
 	atomic_set_bit(sub_params->flags, BT_GATT_SUBSCRIBE_FLAG_VOLATILE);
 
-	LOG_DBG("Subscring to handle %d", handle);
+	LOG_DBG("Subscribing to handle %d", handle);
 	return bt_gatt_subscribe(conn, sub_params);
 }
 
@@ -2025,6 +2025,13 @@ static uint8_t discover_primary_func(struct bt_conn *conn,
 		LOG_DBG("UUID: %s", bt_uuid_str(attr->uuid));
 		prim_service = (struct bt_gatt_service_val *)attr->user_data;
 		LOG_DBG("UUID: %s", bt_uuid_str(prim_service->uuid));
+
+		if (attr->handle == prim_service->end_handle) {
+			LOG_WRN("GMCS without characteristics");
+			discovery_complete(conn, -EBADMSG);
+
+			return BT_GATT_ITER_STOP;
+		}
 
 		mcs_inst->start_handle = attr->handle + 1;
 		mcs_inst->end_handle = prim_service->end_handle;

@@ -38,8 +38,9 @@ struct nxp_dcif_config {
 	dcif_dpi_config_t dpi_config;
 	dcif_output_config_t output_config;
 	dcif_layer_panic_config_t panic_config;
+	uint32_t dma_read_config;
 	/* Initial pixel format from devicetree */
-	enum display_pixel_format init_pixel_format;
+	pixel_format_t init_pixel_format;
 	/* Pointer to first framebuffer */
 	uint8_t *fb_ptr;
 };
@@ -55,7 +56,23 @@ struct nxp_dcif_data {
 	uint32_t fb_bytes;
 	/* Index of next active framebuffer */
 	uint8_t next_idx;
+	/* The next framebuffer contains an unfinished partial update. */
+	bool draw_pending;
 };
+
+static void nxp_dcif_set_layer_stride(const struct nxp_dcif_config *config, uint16_t pitch_bytes)
+{
+	/* The stride field shares one register with transaction and payload size fields. */
+	config->base->L[NXP_DCIF_LAYER].CTRLDESC_L[3] =
+		DCIF_CTRLDESC_L_PITCH(pitch_bytes) | config->dma_read_config;
+}
+
+static void nxp_dcif_flush_rows(uint8_t *row, size_t row_bytes, size_t pitch_bytes, uint16_t height)
+{
+	if (IS_ENABLED(CONFIG_NXP_DCIF_MAINTAIN_CACHE) && (height > 0U)) {
+		sys_cache_data_flush_range(row, ((size_t)(height - 1U) * pitch_bytes) + row_bytes);
+	}
+}
 
 static int nxp_dcif_write(const struct device *dev, const uint16_t x, const uint16_t y,
 			   const struct display_buffer_descriptor *desc, const void *buf)
@@ -65,6 +82,7 @@ static int nxp_dcif_write(const struct device *dev, const uint16_t x, const uint
 	uint32_t h_idx;
 	const uint8_t *src;
 	uint8_t *dst;
+	uint8_t *row;
 
 	__ASSERT((data->pixel_bytes * desc->pitch * desc->height) <= desc->buf_size,
 		 "Input buffer too small");
@@ -76,12 +94,17 @@ static int nxp_dcif_write(const struct device *dev, const uint16_t x, const uint
 		/* We can use the display buffer directly, without copying */
 		LOG_DBG("Setting FB from %p->%p", (void *)data->active_fb, (void *)buf);
 		data->active_fb = buf;
+		data->draw_pending = false;
+
+		if (IS_ENABLED(CONFIG_NXP_DCIF_MAINTAIN_CACHE)) {
+			sys_cache_data_flush_range((void *)data->active_fb, data->fb_bytes);
+		}
 	} else {
 		/* We must use partial framebuffer copy */
 		if (CONFIG_NXP_DCIF_FB_NUM == 0) {
 			LOG_ERR("Partial display refresh requires driver framebuffers");
 			return -ENOTSUP;
-		} else if (data->active_fb != data->fb[data->next_idx]) {
+		} else if (!data->draw_pending && (data->active_fb != data->fb[data->next_idx])) {
 			/*
 			 * Copy the entirety of the current framebuffer to new
 			 * buffer, since we are changing the active buffer address
@@ -89,17 +112,25 @@ static int nxp_dcif_write(const struct device *dev, const uint16_t x, const uint
 			src = data->active_fb;
 			dst = data->fb[data->next_idx];
 			memcpy(dst, src, data->fb_bytes);
+
+			if (IS_ENABLED(CONFIG_NXP_DCIF_MAINTAIN_CACHE)) {
+				sys_cache_data_flush_range(dst, data->fb_bytes);
+			}
 		}
 		/* Write the display update to the active framebuffer */
 		src = buf;
-		dst = data->fb[data->next_idx];
-		dst += data->pixel_bytes * x + (y * data->pitch_bytes);
+		row = data->fb[data->next_idx];
+		row += data->pixel_bytes * x + (y * data->pitch_bytes);
+		dst = row;
 
 		for (h_idx = 0; h_idx < desc->height; h_idx++) {
 			memcpy(dst, src, data->pixel_bytes * desc->width);
 			src += data->pixel_bytes * desc->pitch;
 			dst += data->pitch_bytes;
 		}
+
+		nxp_dcif_flush_rows(row, (size_t)data->pixel_bytes * desc->width, data->pitch_bytes,
+				    desc->height);
 
 		if (data->format == kDCIF_LayerPixelFormatNV12) {
 			/*
@@ -110,15 +141,24 @@ static int nxp_dcif_write(const struct device *dev, const uint16_t x, const uint
 			__ASSERT(((x % 2) == 0) && ((y % 2) == 0), "NV12 requires even x/y");
 
 			src = (const uint8_t *)buf + desc->pitch * desc->height;
-			dst = data->fb[data->next_idx];
-			dst += data->pitch_bytes * config->output_config.height;
-			dst += data->pixel_bytes * x + ((y / 2) * data->pitch_bytes);
+			row = data->fb[data->next_idx];
+			row += data->pitch_bytes * config->output_config.height;
+			row += data->pixel_bytes * x + ((y / 2) * data->pitch_bytes);
+			dst = row;
 
 			for (h_idx = 0; h_idx < desc->height / 2; h_idx++) {
 				memcpy(dst, src, data->pixel_bytes * desc->width);
 				src += data->pixel_bytes * desc->pitch;
 				dst += data->pitch_bytes;
 			}
+
+			nxp_dcif_flush_rows(row, (size_t)data->pixel_bytes * desc->width,
+					    data->pitch_bytes, desc->height / 2U);
+		}
+
+		data->draw_pending = desc->frame_incomplete;
+		if (data->draw_pending) {
+			return 0;
 		}
 
 		LOG_DBG("Setting FB from %p->%p", (void *)data->active_fb,
@@ -127,14 +167,10 @@ static int nxp_dcif_write(const struct device *dev, const uint16_t x, const uint
 		data->active_fb = data->fb[data->next_idx];
 	}
 
-	if (IS_ENABLED(CONFIG_NXP_DCIF_MAINTAIN_CACHE)) {
-		sys_cache_data_flush_range((void *)data->active_fb, data->fb_bytes);
-	}
-
 	k_sem_reset(&data->sem);
 
 	/* Set new framebuffer and trigger a shadow load, taking effect at next VSYNC. */
-	DCIF_SetLayerStride(config->base, NXP_DCIF_LAYER, data->pitch_bytes);
+	nxp_dcif_set_layer_stride(config, data->pitch_bytes);
 	DCIF_SetLayerAddr(config->base, NXP_DCIF_LAYER, (uint32_t)data->active_fb);
 	if (data->format == kDCIF_LayerPixelFormatNV12) {
 		DCIF_SetLayerUVAddr(config->base, NXP_DCIF_LAYER,
@@ -155,6 +191,16 @@ static int nxp_dcif_write(const struct device *dev, const uint16_t x, const uint
 	return 0;
 }
 
+static const pixel_format_t nxp_dcif_supported_pixel_formats[] = {
+	PIXEL_FORMAT_RGB_565,
+	PIXEL_FORMAT_ARGB_8888,
+	PIXEL_FORMAT_RGB_888,
+	PIXEL_FORMAT_BGR_888,
+	PIXEL_FORMAT_ABGR_8888,
+	PIXEL_FORMAT_NV12,
+	0,
+};
+
 static void nxp_dcif_get_capabilities(const struct device *dev,
 				       struct display_capabilities *capabilities)
 {
@@ -165,9 +211,7 @@ static void nxp_dcif_get_capabilities(const struct device *dev,
 
 	capabilities->x_resolution = config->output_config.width;
 	capabilities->y_resolution = config->output_config.height;
-	capabilities->supported_pixel_formats =
-		(PIXEL_FORMAT_RGB_565 | PIXEL_FORMAT_ARGB_8888 | PIXEL_FORMAT_RGB_888 |
-		 PIXEL_FORMAT_BGR_888 | PIXEL_FORMAT_ABGR_8888 | PIXEL_FORMAT_NV12);
+	capabilities->supported_pixel_formats = nxp_dcif_supported_pixel_formats;
 	capabilities->current_orientation = DISPLAY_ORIENTATION_NORMAL;
 
 	switch (data->format) {
@@ -221,7 +265,7 @@ static int nxp_dcif_display_blanking_on(const struct device *dev)
 }
 
 static int nxp_dcif_set_pixel_format(const struct device *dev,
-				      const enum display_pixel_format pixel_format)
+				      const pixel_format_t pixel_format)
 {
 	struct nxp_dcif_data *data = dev->data;
 	const struct nxp_dcif_config *config = dev->config;
@@ -269,14 +313,16 @@ static int nxp_dcif_set_pixel_format(const struct device *dev,
 	 * NV12 is 2-plane: a full Y plane followed by a half-height, interleaved
 	 * UV plane.
 	 */
-	data->fb_bytes = data->pitch_bytes * config->output_config.height *
-			 (pixel_format == PIXEL_FORMAT_NV12 ? 2U : 1U);
+	data->fb_bytes = (pixel_format == PIXEL_FORMAT_NV12) ?
+			 data->pitch_bytes * config->output_config.height * 3U / 2U :
+			 data->pitch_bytes * config->output_config.height;
 
 	/* Update frame buffer pointer. */
 	for (int i = 0; i < CONFIG_NXP_DCIF_FB_NUM; i++) {
 		data->fb[i] = config->fb_ptr + (data->fb_bytes * i);
 	}
 	data->active_fb = config->fb_ptr;
+	data->draw_pending = false;
 
 	/* Clear the framebuffer since the frame size may be larger. */
 	memset(config->fb_ptr, 0, data->fb_bytes * CONFIG_NXP_DCIF_FB_NUM);
@@ -408,7 +454,7 @@ static int nxp_dcif_init(const struct device *dev)
 	/* Clear external memory, as it is uninitialized */
 	memset(config->fb_ptr, 0, data->fb_bytes * CONFIG_NXP_DCIF_FB_NUM);
 
-	DCIF_SetLayerStride(config->base, NXP_DCIF_LAYER, data->pitch_bytes);
+	nxp_dcif_set_layer_stride(config, data->pitch_bytes);
 	DCIF_SetLayerAddr(config->base, NXP_DCIF_LAYER, (uint32_t)data->active_fb);
 	if (data->format == kDCIF_LayerPixelFormatNV12) {
 		DCIF_SetLayerUVAddr(config->base, NXP_DCIF_LAYER,
@@ -444,6 +490,9 @@ static DEVICE_API(display, nxp_dcif_api) = {
 #define NXP_DCIF_FRAMEBUFFER(n) nxp_dcif_frame_buffer_##n
 
 #define NXP_DCIF_DEVICE_INIT(n)									\
+	BUILD_ASSERT(DT_INST_PROP(n, dma_payload_size) >=					\
+		     DT_INST_PROP(n, dma_transaction_size),					\
+		     "DCIF DMA payload must be at least as large as a transaction");		\
 	static void nxp_dcif_config_func_##n(const struct device *dev)				\
 	{											\
 		IRQ_CONNECT(DT_INST_IRQN(n), DT_INST_IRQ(n, priority), nxp_dcif_isr,		\
@@ -460,7 +509,7 @@ static DEVICE_API(display, nxp_dcif_api) = {
 		.irq_config_func = nxp_dcif_config_func_##n,					\
 		.pincfg = COND_CODE_1(DT_INST_NODE_HAS_PROP(n, pinctrl_0),			\
 			(PINCTRL_DT_INST_DEV_CONFIG_GET(n)), (NULL)),				\
-		.init_pixel_format = DT_INST_PROP(n, pixel_format),				\
+		.init_pixel_format = PIX_FMT_DT_INST(n),					\
 		.clock_dev = COND_CODE_1(DT_INST_NODE_HAS_PROP(n, clocks),			\
 					 (DEVICE_DT_GET(DT_INST_CLOCKS_CTLR(n))), (NULL)),	\
 		.clock_subsys = COND_CODE_1(							\
@@ -478,6 +527,9 @@ static DEVICE_API(display, nxp_dcif_api) = {
 			.lowLevel = DT_INST_PROP(n, panic_threshold_low),			\
 			.highLevel = DT_INST_PROP(n, panic_threshold_high),			\
 		},										\
+		.dma_read_config =								\
+			DCIF_CTRLDESC_L_T_SIZE(DT_INST_ENUM_IDX(n, dma_transaction_size)) |	\
+			DCIF_CTRLDESC_L_P_SIZE(DT_INST_ENUM_IDX(n, dma_payload_size)),		\
 		.output_config = {								\
 			.interface = kDCIF_OutputDpi,						\
 			.width = DT_INST_PROP(n, width),					\
@@ -505,13 +557,14 @@ static DEVICE_API(display, nxp_dcif_api) = {
 					 : kDCIF_DpiVsyncActiveLow),				\
 			.format = DT_INST_ENUM_IDX(n, data_bus_width),				\
 			.displayMode = kDCIF_DpiNormal,						\
-			.frameFetch = kDCIF_DpiVfpBegin,					\
-			.txFifoFill = kDCIF_DpiVfpBegin,					\
+			/* Align the framebuffer shadow load with the VSYNC interrupt. */	\
+			.frameFetch = kDCIF_DpiVswBegin,					\
+			.txFifoFill = kDCIF_DpiVbpEnd,						\
 			.enableBackground = true,						\
 		},										\
 		.fb_ptr = NXP_DCIF_FRAMEBUFFER(n),						\
 	};											\
-	DEVICE_DT_INST_DEFINE(n, &nxp_dcif_init, NULL, &nxp_dcif_data_##n,			\
+	DEVICE_DT_INST_DEFINE(n, nxp_dcif_init, NULL, &nxp_dcif_data_##n,			\
 			      &nxp_dcif_config_##n, POST_KERNEL, CONFIG_DISPLAY_INIT_PRIORITY,	\
 			      &nxp_dcif_api);
 

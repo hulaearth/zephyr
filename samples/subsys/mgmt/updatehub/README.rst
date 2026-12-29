@@ -33,9 +33,9 @@ Caveats
   :zephyr:board:`Freedom-K64F <frdm_k64f>` kit using the ethernet connectivity.  The
   application should build and run for other platforms with same connectivity.
 
-* The sample provides overlay files to enable other technologies like WIFI,
+* The sample provides extra config files to enable other technologies like WIFI,
   802.15.4 or OpenThread.  These technologies depends on
-  hardware resources and the correspondent overlay was designed to be generic
+  hardware resources and the correspondent extra config file was designed to be generic
   instead full optimized.
 
 * It is important understand that some wireless technologies may require a
@@ -103,35 +103,48 @@ Step 2.2: UpdateHub Cloud
 The UpdateHub Cloud is an enterprise-grade solution.  It provides almost same
 resources than UpdateHub-CE with the DTLS as main diferential.  For more
 details on how to use the UpdateHub Cloud please refer to the documentation on
-`updatehub.io`_.  The UpdateHub Cloud has the option to use CoAPS/DTLS or not.
-If you want to use the CoAPS/DTLS, simply add the ``overlay-dtls.conf`` when
-building the sample.  You can use the provided certificate for test this
-example or create your own.  The below procedure instruct how create a new
-certificate using openssl on a Linux machine on terminal ``terminal 2``.
+`updatehub.io`_.
 
-.. code-block:: console
+The UpdateHub Cloud accepts plain CoAP on port 5683 and CoAPS (DTLS 1.2) on
+port 5684.  To use CoAPS, add ``dtls.conf`` when building the sample.
+The server authenticates with an ECDSA P-256 certificate signed by an
+UpdateHub root CA, and the device verifies that chain and the server name
+:kconfig:option:`CONFIG_UPDATEHUB_SERVER`.  The device does not authenticate
+itself with a certificate, so it never holds a private key.
 
-    openssl genrsa -out privkey.pem 512
-    openssl req -new -x509 -key privkey.pem -out servercert.pem
+The sample ships the UpdateHub root CA certificates in
+:zephyr_file:`samples/subsys/mgmt/updatehub/src/certificates/updatehub-root-ca.pem`
+and registers them as one ``TLS_CREDENTIAL_CA_CERTIFICATE`` under the security
+tag :kconfig:option:`CONFIG_UPDATEHUB_DTLS_SEC_TAG`:
 
-The ``servercert`` and ``privkey`` files must be embedded in the application
-by ``certificates.h`` file.  The following procedure can be used to generated
-the required ``der`` files:
+* ``UpdateHub Device Root CA R1``, which signs the current server certificate,
+  SHA-256 fingerprint
+  ``D2:D8:AB:2C:24:05:FC:1D:71:85:7C:96:62:3C:B6:60:11:2A:D2:32:77:74:89:52:29:CA:58:88:E7:02:49:3E``
+* ``UpdateHub Device Root CA R2``, a standby root, so the server can move to
+  it without a firmware update, SHA-256 fingerprint
+  ``73:E8:0C:AE:CF:AD:A9:4E:89:0C:EC:F4:E1:C0:D1:39:F6:90:D5:E8:EB:D7:7E:74:09:3D:7B:29:A0:1D:C2:AB``
 
-.. code-block:: console
+Keep both roots in products so they keep working when the server moves to the
+standby root.  Zephyr keeps one credential per type and security tag, so several
+roots must share one PEM file rather than be added one by one.
 
-    openssl x509 -in servercert.pem -outform DER -out servercert.der
-    openssl pkcs8 -topk8 -inform PEM -outform DER -nocrypt -in privkey.pem
-      -out privkey.der
+To test against a server of your own, build with ``CONFIG_SAMPLE_ROOT_CA_FILE``
+pointing to a PEM file with the root CA that signs that server's certificate,
+and set :kconfig:option:`CONFIG_UPDATEHUB_SERVER` to a name present in the
+server certificate.
 
+.. note::
 
-The ``der`` files should be placed on the sample source at certificates
-directory.
+    Certificate validity dates are only checked when
+    :kconfig:option:`CONFIG_MBEDTLS_HAVE_TIME_DATE` is enabled, which requires a
+    trusted wall clock (for example SNTP or an RTC) to be set before the first
+    connection.  With the option enabled and no valid clock, the handshake
+    rejects every certificate as not yet valid.
 
 .. note::
 
     When using UpdateHub Cloud server it is necessary update your own
-    ``overlay-prj.conf`` with option :kconfig:option:`CONFIG_UPDATEHUB_CE` equal ``n``.
+    ``local.conf`` with option :kconfig:option:`CONFIG_UPDATEHUB_CE` equal ``n``.
 
 
 Step 3: Configure UpdateHub Sample
@@ -145,21 +158,22 @@ value will select UpdateHub-CE otherwise ``n`` selects UpdateHub Cloud.
 
 Set :kconfig:option:`CONFIG_UPDATEHUB_SERVER` with your local IP address that runs the
 UpdateHub-CE server edition.  If your are using a service provider a DNS name
-is a valid option too.  This option is only valid when using UpdateHub-CE.
+is a valid option too.  When using UpdateHub Cloud it defaults to
+``coap.updatehub.io``.
 
 Set :kconfig:option:`CONFIG_UPDATEHUB_POLL_INTERVAL` with the polling period of your
 preference, remembering that the limit is between 0 and 43200 minutes
 (30 days).  The default value is 1440 minutes (24h).
 
 Set :kconfig:option:`CONFIG_UPDATEHUB_PRODUCT_UID` with your product ID.  When using
-UpdateHub-CE the valid is available at ``overlay-prj.conf.example`` file.
+UpdateHub-CE the valid is available at ``local.conf.example`` file.
 
 
 Step 4: Build UpdateHub App
 ===========================
 
-In order to correctly build UpdateHub the overlay files must be use correctly.
-More information about overlay files in :ref:`important-build-vars`.
+In order to correctly build UpdateHub the extra config files must be used correctly.
+More information about extra config files in :ref:`important-build-vars`.
 
 .. note::
     It is out of scope at this moment provide support for experimental
@@ -175,14 +189,14 @@ The ethernet depends only from base configuration.
     :zephyr-app: samples/subsys/mgmt/updatehub
     :board: [ frdm_k64f | nucleo_f767zi ]
     :build-dir: app
-    :gen-args: -DEXTRA_CONF_FILE=overlay-prj.conf
+    :gen-args: -DEXTRA_CONF_FILE=local.conf
     :goals: build
     :compact:
 
 Step 4.2: Build for WiFi
 ------------------------
 
-For WiFi, it needs add ``overlay-wifi.conf``.  Here a shield provides WiFi
+For WiFi, it needs add ``wifi.conf``.  Here a shield provides WiFi
 connectivity using, for instance, arduino headers.  See :ref:`module_esp_8266`
 for details.
 
@@ -190,7 +204,7 @@ for details.
     :zephyr-app: samples/subsys/mgmt/updatehub
     :board: [ frdm_k64f | nrf52840dk/nrf52840 | nucleo_f767zi ]
     :build-dir: app
-    :gen-args: -DEXTRA_CONF_FILE="overlay-wifi.conf;overlay-prj.conf"
+    :gen-args: -DEXTRA_CONF_FILE="wifi.conf;local.conf"
     :shield: esp_8266_arduino
     :goals: build
     :compact:
@@ -202,7 +216,7 @@ for details.
 Step 4.3: Build for IEEE 802.15.4 [experimental]
 ------------------------------------------------
 
-For IEEE 802.15.4 needs add ``overlay-802154.conf``.  This requires two nodes:
+For IEEE 802.15.4 needs add ``802154.conf``.  This requires two nodes:
 one will be the host and the second one will be the device under test.  The
 validation needs a Linux kernel >= 4.9 with all 6loWPAN support. It is out of scope
 at this moment provide support since it is experimental.  The gateway was
@@ -212,7 +226,7 @@ tested with both native linux driver and ``atusb``.
     :zephyr-app: samples/subsys/mgmt/updatehub
     :board: nrf52840dk/nrf52840
     :build-dir: app
-    :gen-args: -DEXTRA_CONF_FILE="overlay-802154.conf;overlay-prj.conf"
+    :gen-args: -DEXTRA_CONF_FILE="802154.conf;local.conf"
     :goals: build
     :compact:
 
@@ -220,7 +234,7 @@ tested with both native linux driver and ``atusb``.
     :zephyr-app: samples/subsys/mgmt/updatehub
     :board: [ frdm_k64f | nucleo_f767zi ]
     :build-dir: app
-    :gen-args: -DEXTRA_CONF_FILE="overlay-802154.conf;overlay-prj.conf"
+    :gen-args: -DEXTRA_CONF_FILE="802154.conf;local.conf"
     :shield: atmel_rf2xx_arduino
     :goals: build
     :compact:
@@ -228,7 +242,7 @@ tested with both native linux driver and ``atusb``.
 Step 4.4: Build for OpenThread Network [experimental]
 -----------------------------------------------------
 
-The OpenThread requires the ``overlay-ot.conf``.  It requires two nodes:
+The OpenThread requires the ``ot.conf``.  It requires two nodes:
 one will be the host NCP and the second one will be the device under test.  The
 validation needs a Linux kernel >= 4.9 with optional NAT-64 support.  The
 start point is try reproduce the `OpenThread Router`_. It is
@@ -239,7 +253,7 @@ gateway was tested using two boards with OpenThread 1.1.1 on NCP mode.
     :zephyr-app: samples/subsys/mgmt/updatehub
     :board: nrf52840dk/nrf52840
     :build-dir: app
-    :gen-args: -DEXTRA_CONF_FILE="overlay-ot.conf;overlay-prj.conf"
+    :gen-args: -DEXTRA_CONF_FILE="ot.conf;local.conf"
     :goals: build
     :compact:
 
@@ -319,7 +333,7 @@ First, install UpdateHub Utilities (``uhu``) on your system, using:
     pip3 install --user uhu
 
 After installing uhu you will need to set the ``product-uid``.  The value for
-UpdateHub-CE can be found at ``overlay-prj.conf.example`` file.  For UpdateHub
+UpdateHub-CE can be found at ``local.conf.example`` file.  For UpdateHub
 Cloud, you need copy the value from the web interface.
 
 .. code-block:: console
@@ -378,7 +392,7 @@ be used to speed-up.
     The message ``Could not receive data`` means that the application was not
     able to reached the updatehub server for some reason.  The most common
     cases are server down, missing network routes and forget to change the
-    content of ``overlay-prj.conf`` file.
+    content of ``local.conf`` file.
 
 
 Step 11: Create a rollout

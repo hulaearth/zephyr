@@ -22,9 +22,19 @@ LOG_MODULE_REGISTER(LIS3MDL, CONFIG_SENSOR_LOG_LEVEL);
 static void lis3mdl_convert(struct sensor_value *val, int16_t raw_val,
 			    uint16_t divider)
 {
-	/* val = raw_val / divider */
-	val->val1 = raw_val / divider;
-	val->val2 = (((int64_t)raw_val % divider) * 1000000L) / divider;
+	int32_t rem;
+	int32_t milli;
+
+	/*
+	 * val = raw_val / divider
+	 * Explicit int32_t casts keep division signed on 16-bit int targets,
+	 * and splitting 10^6 into 1000 * 1000 keeps all intermediates in int32_t.
+	 */
+	val->val1 = (int32_t)raw_val / (int32_t)divider;
+	rem = (int32_t)raw_val % (int32_t)divider;
+	milli = rem * 1000;
+	val->val2 = (milli / (int32_t)divider) * 1000 +
+		    ((milli % (int32_t)divider) * 1000) / (int32_t)divider;
 }
 
 static int lis3mdl_channel_get(const struct device *dev,
@@ -201,7 +211,7 @@ static int lis3mdl_pm_action(const struct device *dev, enum pm_device_action act
 #define LIS3MDL_DEFINE(inst)									\
 	static struct lis3mdl_data lis3mdl_data_##inst;						\
 												\
-	static struct lis3mdl_config lis3mdl_config_##inst = {					\
+	static const struct lis3mdl_config lis3mdl_config_##inst = {				\
 		.i2c = I2C_DT_SPEC_INST_GET(inst),						\
 		IF_ENABLED(CONFIG_LIS3MDL_TRIGGER,						\
 			   (.irq_gpio = GPIO_DT_SPEC_INST_GET_OR(inst, irq_gpios, { 0 }),))	\

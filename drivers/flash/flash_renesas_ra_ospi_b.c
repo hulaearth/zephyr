@@ -9,6 +9,7 @@
 #include <zephyr/kernel.h>
 #include <zephyr/device.h>
 #include <zephyr/init.h>
+#include <zephyr/cache.h>
 #include <zephyr/logging/log.h>
 #include <zephyr/drivers/pinctrl.h>
 #include <zephyr/drivers/flash.h>
@@ -117,6 +118,19 @@ struct flash_renesas_ra_ospi_b_config {
 	const uint8_t desired_protocol;
 	const uint8_t jedec_id[JESD216_READ_ID_LEN];
 };
+
+static void flash_ospi_b_invalidate_dcache(uintptr_t addr, size_t size)
+{
+	size_t line_size = sys_cache_data_line_size_get();
+
+	if (IS_ENABLED(CONFIG_DCACHE) && IS_ENABLED(CONFIG_CACHE_MANAGEMENT) && (line_size > 0U) &&
+	    (size > 0U)) {
+		uintptr_t start = ROUND_DOWN(addr, line_size);
+		uintptr_t end = ROUND_UP(addr + size, line_size);
+
+		(void)sys_cache_data_invd_range((void *)start, end - start);
+	}
+}
 
 static int flash_ospi_b_wait_operation(ospi_b_instance_ctrl_t *p_ctrl, uint32_t timeout)
 {
@@ -456,8 +470,8 @@ static int flash_renesas_ra_ospi_b_erase(const struct device *dev, off_t offset,
 		return -EINVAL;
 	}
 
-	ret = flash_get_page_info_by_offs(dev, (offset + len), &page_info_end);
-	if ((ret != 0) || ((offset + len) != page_info_end.start_offset)) {
+	ret = flash_get_page_info_by_offs(dev, offset + len - 1, &page_info_end);
+	if ((ret != 0) || ((offset + len) != (page_info_end.start_offset + page_info_end.size))) {
 		LOG_ERR("The size %zu is not aligned with the ending sector", len);
 		return -EINVAL;
 	}
@@ -525,6 +539,9 @@ static int flash_renesas_ra_ospi_b_erase(const struct device *dev, off_t offset,
 				LOG_ERR("Wait for erase to finish timeout");
 				break;
 			}
+
+			flash_ospi_b_invalidate_dcache(
+				(uintptr_t)config->start_address + (uintptr_t)offset, erase_size);
 
 			offset += erase_size;
 			len -= erase_size;
@@ -685,6 +702,9 @@ static int flash_renesas_ra_ospi_b_write(const struct device *dev, off_t offset,
 			break;
 		}
 
+		flash_ospi_b_invalidate_dcache((uintptr_t)config->start_address + (uintptr_t)offset,
+					       size);
+
 		len -= size;
 		offset += size;
 		p_src = p_src + size;
@@ -798,6 +818,7 @@ static int flash_ospi_b_setup_calibrate_data(struct flash_renesas_ra_ospi_b_data
 			LOG_DBG("Wait for erase operation completes Failed");
 			return ret;
 		}
+		flash_ospi_b_invalidate_dcache(calib_sector_address, erase_type->size);
 
 		/* Write auto-calibration data to the flash */
 		err = R_OSPI_B_Write(&data->ospi_b_ctrl, (uint8_t *)&autocalibration_data,
@@ -813,6 +834,7 @@ static int flash_ospi_b_setup_calibrate_data(struct flash_renesas_ra_ospi_b_data
 			LOG_DBG("Wait for write operation completes Failed");
 			return ret;
 		}
+		flash_ospi_b_invalidate_dcache(calib_sector_address, sizeof(autocalibration_data));
 
 		if (memcmp((uint8_t *)calib_sector_address, &autocalibration_data,
 			   sizeof(autocalibration_data)) != 0) {
@@ -2197,43 +2219,6 @@ static int flash_ospi_b_update_flash_config(const struct device *dev)
 
 	} else if (target_mode == JESD216_MODE_111) {
 		data->ospi_b_command_set.p_table = &data->ospi_b_command_set_table;
-
-		ret = flash_ospi_b_write_enable(data);
-		if (ret != 0) {
-			return ret;
-		}
-
-		spi_flash_direct_transfer_t transfer_write_sample = {.command = 0x02,
-								     .command_length = 1,
-								     .address = 0x8,
-								     .address_length = 3,
-								     .data = 0x87654321,
-								     .data_length = 4,
-								     .dummy_cycles = 0};
-
-		err = R_OSPI_B_DirectTransfer(&data->ospi_b_ctrl, &transfer_write_sample,
-					      SPI_FLASH_DIRECT_TRANSFER_DIR_WRITE);
-		if (err != FSP_SUCCESS) {
-			return -EIO;
-		}
-		ret = flash_ospi_b_wait_operation(&data->ospi_b_ctrl, MAX_TIME_WRITE);
-		if (ret != 0) {
-			return -EIO;
-		}
-
-		spi_flash_direct_transfer_t transfer_read = {.command = 0x0b,
-							     .command_length = 1,
-							     .address = 0x8,
-							     .address_length = 3,
-							     .data_length = 1,
-							     .dummy_cycles = 8};
-
-		err = R_OSPI_B_DirectTransfer(&data->ospi_b_ctrl, &transfer_read,
-					      SPI_FLASH_DIRECT_TRANSFER_DIR_READ);
-		if (err != FSP_SUCCESS) {
-			return -EIO;
-		}
-		LOG_DBG("Data 1-1-1: 0x%02x", transfer_read.data);
 
 		/* Init SPI module mode to SPI mode to using memory map */
 		err = R_OSPI_B_SpiProtocolSet(&data->ospi_b_ctrl, SPI_FLASH_PROTOCOL_1S_1S_1S);

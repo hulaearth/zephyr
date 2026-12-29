@@ -107,6 +107,7 @@
 
 &clock {
 	compatible = "microchip,pic32cz-ca-clock";
+	flash-address-wait-state-en = <1>;
 
 	xosc: xosc {
 		compatible = "microchip,pic32cz-ca-xosc";
@@ -182,6 +183,12 @@
 			gclkperiph-src = "gclk0";
 			gclkperiph-en = <1>;
 		};
+
+		tcc1 {
+			subsystem = <CLOCK_MCHP_GCLKPERIPH_ID_TCC1>;
+			gclkperiph-src = "gclk0";
+			gclkperiph-en = <1>;
+		};
 	};
 
 	mclkdomain: mclkdomain {
@@ -209,6 +216,11 @@
 
 		sercom2 {
 			subsystem = <CLOCK_MCHP_MCLKPERIPH_ID_SERCOM2>;
+			mclk-en = <1>;
+		};
+
+		tcc1 {
+			subsystem = <CLOCK_MCHP_MCLKPERIPH_ID_TCC1>;
 			mclk-en = <1>;
 		};
 	};
@@ -260,6 +272,27 @@ i2c0: &sercom9 {
 		address-width = <8>;
 		timeout = <5>;
 	};
+
+	eeprom_mac: eeprom@5e {
+		compatible = "atmel,at24", "atmel,24mac402";
+		reg = <0x5e>;
+		size = <256>;
+		pagesize = <16>;
+		address-width = <8>;
+		timeout = <5>;
+		read-only;
+
+		nvmem-layout {
+			compatible = "fixed-layout";
+			#address-cells = <1>;
+			#size-cells = <1>;
+
+			mac_address: mac-address@9a {
+				reg = <0x9a 6>;
+				#nvmem-cell-cells = <0>;
+			};
+		};
+	};
 };
 
 &sercom2 {
@@ -300,5 +333,18 @@ i2c0: &sercom9 {
 	pinctrl-names = "default";
 	#io-channel-cells = <1>;
 	adc-div-ratio = <1>;
+	status = "okay";
+};
+
+&tcc1 {
+	compatible = "microchip,tcc-g1-pwm";
+	#pwm-cells = <3>;
+	prescaler = <16>;
+	pinctrl-0 = <&tcc1_pwm_default>;
+	pinctrl-names = "default";
+	status = "okay";
+};
+
+&eic {
 	status = "okay";
 };

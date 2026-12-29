@@ -24,6 +24,7 @@
 /* GICv3.1 Support for Extended SPI Range */
 #define GIC_ESPI_START        4096
 #define GIC_ESPI_END          5119
+#define GIC_LPI_INT_BASE      8192U
 #define GIC_DIST_IGROUPRnE    0x1000
 #define GIC_DIST_ISENABLERnE  0x1200
 #define GIC_DIST_ICENABLERnE  0x1400
@@ -68,6 +69,6 @@
 #else
 #define GET_DIST_BASE(intid)                                                                       \
 	((intid < GIC_SPI_INT_BASE) ? (gic_get_rdist() + GICR_SGI_BASE_OFF) : GIC_DIST_BASE)
-#define GIC_IS_ESPI(intid) ((intid >= GIC_ESPI_START) && (intid <= GIC_ESPI_END))
+#define GIC_IS_ESPI(intid) (((intid) >= GIC_ESPI_START) && ((intid) <= GIC_ESPI_END))
 #endif
 #endif /* ZEPHYR_INCLUDE_DRIVERS_INTC_GIC_COMMON_PRIV_H */

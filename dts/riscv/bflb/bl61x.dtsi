@@ -20,6 +20,10 @@
 	#address-cells = <1>;
 	#size-cells = <1>;
 
+	chosen {
+		zephyr,crypto-hash = &sec_eng_sha;
+	};
+
 	tsen: tsen {
 		compatible = "bflb,tsen";
 		io-channels = <&adc0 0>;
@@ -129,7 +133,8 @@
 			#size-cells = <1>;
 			riscv,isa-base = "rv32i";
 			riscv,isa-extensions = "i", "m", "a", "f", "c", "zicsr", "zifencei",
-					       "xtheadba", "xtheadbb", "xtheadbs", "xtheadcmo";
+					       "xtheadba", "xtheadbb", "xtheadbs",
+					       "xtheadsync", "xtheadcmo";
 			status = "okay";
 
 			clic: clic@e0800000 {

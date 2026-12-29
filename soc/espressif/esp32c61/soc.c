@@ -8,6 +8,7 @@
 #include <soc_init.h>
 #include <flash_init.h>
 #include <esp_private/cache_utils.h>
+#include <esp_private/spi_flash_os.h>
 #include <esp_private/system_internal.h>
 #include <esp_timer.h>
 #include <efuse_virtual.h>
@@ -44,10 +45,11 @@ void IRAM_ATTR __esp_platform_app_start(void)
 	esp_timer_early_init();
 
 	esp_flash_config();
+	esp_mspi_pin_reserve();
 
 	esp_efuse_init_virtual();
 
-#if CONFIG_ESP_SPIRAM
+#if CONFIG_SOC_FAMILY_ESPRESSIF_SPIRAM
 	esp_init_psram();
 
 #if CONFIG_SHARED_MULTI_HEAP
@@ -72,6 +74,7 @@ void IRAM_ATTR __esp_platform_mcuboot_start(void)
 	CODE_UNREACHABLE;
 }
 
+#ifndef CONFIG_SEMIHOST_CONSOLE
 int IRAM_ATTR arch_printk_char_out(int c)
 {
 	if (c == '\n') {
@@ -80,6 +83,7 @@ int IRAM_ATTR arch_printk_char_out(int c)
 	esp_rom_output_tx_one_char(c);
 	return 0;
 }
+#endif /* !CONFIG_SEMIHOST_CONSOLE */
 
 void sys_arch_reboot(int type)
 {

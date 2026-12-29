@@ -15,6 +15,11 @@
 
 #include <zephyr/irq.h>
 #include <zephyr/logging/log.h>
+
+#if defined(CONFIG_SOC_SERIES_ESP32S3)
+#include <esp_private/esp_clk_utils.h>
+#endif
+
 LOG_MODULE_DECLARE(clock_control, CONFIG_CLOCK_CONTROL_LOG_LEVEL);
 
 static void esp32_enable_ext_slow_clk(uint8_t slow_clk, bool enable)
@@ -171,15 +176,17 @@ int esp32_cpu_clock_configure(const struct esp32_cpu_clock_config *cpu_cfg)
 		clock_init_done = true;
 	}
 
-#if CONFIG_ESP_CONSOLE_UART_NUM >= 0
-	esp_rom_output_tx_wait_idle(CONFIG_ESP_CONSOLE_UART_NUM);
+#if CONFIG_SOC_FAMILY_ESPRESSIF_CONSOLE_UART_NUM >= 0
+	esp_rom_output_tx_wait_idle(CONFIG_SOC_FAMILY_ESPRESSIF_CONSOLE_UART_NUM);
 
 #if defined(CONFIG_SOC_SERIES_ESP32C2)
 	if (cpu_cfg->clk_src == SOC_CPU_CLK_SRC_XTAL) {
-		uart_ll_set_sclk(UART_LL_GET_HW(CONFIG_ESP_CONSOLE_UART_NUM), UART_SCLK_XTAL);
-		uart_ll_set_baudrate(UART_LL_GET_HW(CONFIG_ESP_CONSOLE_UART_NUM),
-				     CONFIG_ESP_CONSOLE_UART_BAUDRATE, cpu_cfg->xtal_freq * MHZ(1));
-		esp_rom_output_tx_wait_idle(CONFIG_ESP_CONSOLE_UART_NUM);
+		uart_ll_set_sclk(UART_LL_GET_HW(CONFIG_SOC_FAMILY_ESPRESSIF_CONSOLE_UART_NUM),
+				 UART_SCLK_XTAL);
+		uart_ll_set_baudrate(UART_LL_GET_HW(CONFIG_SOC_FAMILY_ESPRESSIF_CONSOLE_UART_NUM),
+				     CONFIG_SOC_FAMILY_ESPRESSIF_CONSOLE_UART_BAUDRATE,
+				     cpu_cfg->xtal_freq * MHZ(1));
+		esp_rom_output_tx_wait_idle(CONFIG_SOC_FAMILY_ESPRESSIF_CONSOLE_UART_NUM);
 	}
 #endif
 #else
@@ -196,32 +203,43 @@ int esp32_cpu_clock_configure(const struct esp32_cpu_clock_config *cpu_cfg)
 
 	unsigned int key = irq_lock();
 
+#if defined(CONFIG_SOC_SERIES_ESP32S3)
+	esp_clk_utils_mspi_speed_mode_sync_before_cpu_freq_switching(cpu_cfg->xtal_freq,
+								     cpu_cfg->xtal_freq);
+#endif
 	rtc_clk_cpu_freq_set_config(&new_config);
+#if defined(CONFIG_SOC_SERIES_ESP32S3)
+	esp_clk_utils_mspi_speed_mode_sync_after_cpu_freq_switching(new_config.source_freq_mhz,
+								    new_config.freq_mhz);
+#endif
 
 	esp_cpu_set_cycle_count((uint64_t)esp_cpu_get_cycle_count() * cpu_cfg->cpu_freq /
 				old_config.freq_mhz);
 	irq_unlock(key);
 
-#if defined(CONFIG_ESP_CONSOLE_UART)
+#if defined(CONFIG_SOC_FAMILY_ESPRESSIF_CONSOLE_UART)
 #if defined(CONFIG_SOC_SERIES_ESP32C2)
 	if (cpu_cfg->clk_src == SOC_CPU_CLK_SRC_PLL) {
 		uint32_t uart_sclk_freq;
 
 		esp_clk_tree_src_get_freq_hz(
 			UART_SCLK_DEFAULT, ESP_CLK_TREE_SRC_FREQ_PRECISION_CACHED, &uart_sclk_freq);
-		uart_ll_set_sclk(UART_LL_GET_HW(CONFIG_ESP_CONSOLE_UART_NUM), UART_SCLK_DEFAULT);
-		uart_ll_set_baudrate(UART_LL_GET_HW(CONFIG_ESP_CONSOLE_UART_NUM),
-				     CONFIG_ESP_CONSOLE_UART_BAUDRATE, uart_sclk_freq);
+		uart_ll_set_sclk(UART_LL_GET_HW(CONFIG_SOC_FAMILY_ESPRESSIF_CONSOLE_UART_NUM),
+				 UART_SCLK_DEFAULT);
+		uart_ll_set_baudrate(UART_LL_GET_HW(CONFIG_SOC_FAMILY_ESPRESSIF_CONSOLE_UART_NUM),
+				     CONFIG_SOC_FAMILY_ESPRESSIF_CONSOLE_UART_BAUDRATE,
+				     uart_sclk_freq);
 	}
 #else
 	soc_module_clk_t uart_sclk;
 	uint32_t uart_clock_src_hz;
 
-	uart_ll_get_sclk(UART_LL_GET_HW(CONFIG_ESP_CONSOLE_UART_NUM), &uart_sclk);
+	uart_ll_get_sclk(UART_LL_GET_HW(CONFIG_SOC_FAMILY_ESPRESSIF_CONSOLE_UART_NUM), &uart_sclk);
 	if (esp_clk_tree_src_get_freq_hz(uart_sclk, ESP_CLK_TREE_SRC_FREQ_PRECISION_CACHED,
 					 &uart_clock_src_hz) == ESP_OK) {
-		uart_ll_set_baudrate(UART_LL_GET_HW(CONFIG_ESP_CONSOLE_UART_NUM),
-				     CONFIG_ESP_CONSOLE_UART_BAUDRATE, uart_clock_src_hz);
+		uart_ll_set_baudrate(UART_LL_GET_HW(CONFIG_SOC_FAMILY_ESPRESSIF_CONSOLE_UART_NUM),
+				     CONFIG_SOC_FAMILY_ESPRESSIF_CONSOLE_UART_BAUDRATE,
+				     uart_clock_src_hz);
 	}
 #endif
 #endif

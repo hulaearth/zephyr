@@ -213,9 +213,6 @@ int z_impl_zephyr_write_stdout(const void *buffer, int nbytes)
 	int i;
 
 	for (i = 0; i < nbytes; i++) {
-		if (*(buf + i) == '\n') {
-			_stdout_hook('\r');
-		}
 		_stdout_hook(*(buf + i));
 	}
 	return nbytes;
@@ -315,7 +312,7 @@ void *_sbrk(intptr_t count)
 
 	ptr = ((char *)HEAP_BASE) + heap_sz;
 
-	if ((heap_sz + count) < MAX_HEAP_SIZE) {
+	if ((heap_sz + count) <= MAX_HEAP_SIZE) {
 		heap_sz += count;
 		ret = ptr;
 

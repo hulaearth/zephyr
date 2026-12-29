@@ -48,6 +48,11 @@ LOG_MODULE_DECLARE(os, CONFIG_KERNEL_LOG_LEVEL);
  */
 struct k_spinlock z_mm_lock;
 
+struct k_spinlock *z_mm_lock_get(void)
+{
+	return &z_mm_lock;
+}
+
 /*
  * General page frame management
  */
@@ -611,6 +616,21 @@ static int map_anon_page(void *addr, uint32_t flags, bool *recovered)
 	return 0;
 }
 
+/* Whether location is the token of a demand-mapped page never paged in */
+#if defined(CONFIG_DEMAND_MAPPING)
+static inline bool is_unpaged_anon_location(uintptr_t location)
+{
+	return (location == ARCH_UNPAGED_ANON_ZERO) || (location == ARCH_UNPAGED_ANON_UNINIT);
+}
+#elif defined(CONFIG_DEMAND_PAGING)
+static inline bool is_unpaged_anon_location(uintptr_t location)
+{
+	ARG_UNUSED(location);
+
+	return false;
+}
+#endif
+
 /**
  * Undo pages previously established by map_anon_page().
  *
@@ -642,13 +662,16 @@ static int unmap_anon_pages(void *virt, size_t sz)
 			/*
 			 * No pf is associated with this mapping.
 			 * Simply get rid of the MMU entry and free
-			 * corresponding backing store.
+			 * corresponding backing store. A demand-mapped
+			 * page that was never paged in has none.
 			 */
 			ret = arch_mem_unmap(pos, CONFIG_MMU_PAGE_SIZE);
 			__ASSERT(ret == 0, "%s: arch_mem_unmap() returned %d", __func__,
 				 ret);
 
-			k_mem_paging_backing_store_location_free(location);
+			if (!is_unpaged_anon_location(location)) {
+				k_mem_paging_backing_store_location_free(location);
+			}
 
 			if (ret != 0) {
 				goto unmap_anon_out;
@@ -1341,8 +1364,6 @@ void z_mem_manage_init(void)
 	k_spinlock_key_t key = k_spin_lock(&z_mm_lock);
 
 	free_page_frame_list_init();
-
-	ARG_UNUSED(addr);
 
 #ifdef CONFIG_ARCH_HAS_RESERVED_PAGE_FRAMES
 	/* If some page frames are unavailable for use as memory, arch

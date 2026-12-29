@@ -131,7 +131,6 @@ static int lsm6dsvxxx_decoder_get_frame_count(const uint8_t *buffer,
 			*frame_count = rdata->has_accel ? 1 : 0;
 			return 0;
 
-#if defined(CONFIG_LSM6DSVXXX_ENABLE_TEMP)
 		case SENSOR_CHAN_GYRO_X:
 		case SENSOR_CHAN_GYRO_Y:
 		case SENSOR_CHAN_GYRO_Z:
@@ -139,6 +138,7 @@ static int lsm6dsvxxx_decoder_get_frame_count(const uint8_t *buffer,
 			*frame_count = rdata->has_gyro ? 1 : 0;
 			return 0;
 
+#if defined(CONFIG_LSM6DSVXXX_ENABLE_TEMP)
 		case SENSOR_CHAN_DIE_TEMP:
 			*frame_count = rdata->has_temp ? 1 : 0;
 			return 0;
@@ -268,7 +268,8 @@ static int generate_accel_output(const uint8_t *buffer, int count, uint16_t xl_c
 				 void *data_out)
 {
 	struct sensor_three_axis_data *out = data_out;
-	const struct lsm6dsvxxx_fifo_data *edata = (const struct lsm6dsvxxx_fifo_data *)buffer;
+	const struct lsm6dsvxxx_fifo_data *edata =
+		CONTAINER_OF(header, struct lsm6dsvxxx_fifo_data, header);
 	int16_t x, y, z;
 	const struct lsm6dsvxxx_config *cfg = header->cfg;
 	const int32_t scale = cfg->accel_scaler[header->accel_fs];
@@ -286,9 +287,9 @@ static int generate_accel_output(const uint8_t *buffer, int count, uint16_t xl_c
 
 	out->shift = cfg->accel_bit_shift[header->accel_fs];
 
-	out->readings[count].x = Q31_SHIFT_MICROVAL(scale * x, out->shift);
-	out->readings[count].y = Q31_SHIFT_MICROVAL(scale * y, out->shift);
-	out->readings[count].z = Q31_SHIFT_MICROVAL(scale * z, out->shift);
+	out->readings[count].x = Q31_SHIFT_MICROVAL((int64_t)scale * x, out->shift);
+	out->readings[count].y = Q31_SHIFT_MICROVAL((int64_t)scale * y, out->shift);
+	out->readings[count].z = Q31_SHIFT_MICROVAL((int64_t)scale * z, out->shift);
 
 	return 0;
 }
@@ -299,7 +300,8 @@ static int generate_gyro_output(const uint8_t *buffer, int count, uint16_t gy_co
 				 void *data_out)
 {
 	struct sensor_three_axis_data *out = data_out;
-	const struct lsm6dsvxxx_fifo_data *edata = (const struct lsm6dsvxxx_fifo_data *)buffer;
+	const struct lsm6dsvxxx_fifo_data *edata =
+		CONTAINER_OF(header, struct lsm6dsvxxx_fifo_data, header);
 	int16_t x, y, z;
 	const int32_t scale = gyro_scaler[header->gyro_fs];
 
@@ -330,7 +332,8 @@ static int generate_temp_output(const uint8_t *buffer, int count, uint16_t temp_
 				 void *data_out)
 {
 	struct sensor_q31_data *out = data_out;
-	const struct lsm6dsvxxx_fifo_data *edata = (const struct lsm6dsvxxx_fifo_data *)buffer;
+	const struct lsm6dsvxxx_fifo_data *edata =
+		CONTAINER_OF(header, struct lsm6dsvxxx_fifo_data, header);
 	int16_t t;
 	int64_t t_uC;
 
@@ -358,7 +361,8 @@ static int generate_game_rot_output(const uint8_t *buffer, int count, uint16_t g
 				    void *data_out)
 {
 	struct sensor_game_rotation_vector_data *out = data_out;
-	const struct lsm6dsvxxx_fifo_data *edata = (const struct lsm6dsvxxx_fifo_data *)buffer;
+	const struct lsm6dsvxxx_fifo_data *edata =
+		CONTAINER_OF(header, struct lsm6dsvxxx_fifo_data, header);
 	const struct lsm6dsvxxx_config *cfg = header->cfg;
 	union { float32_t f; uint32_t i; } x, y, z;
 	float32_t w;
@@ -397,7 +401,8 @@ static int generate_gbias_output(const uint8_t *buffer, int count, uint16_t gbia
 				 void *data_out)
 {
 	struct sensor_three_axis_data *out = data_out;
-	const struct lsm6dsvxxx_fifo_data *edata = (const struct lsm6dsvxxx_fifo_data *)buffer;
+	const struct lsm6dsvxxx_fifo_data *edata =
+		CONTAINER_OF(header, struct lsm6dsvxxx_fifo_data, header);
 	int16_t x, y, z;
 	const int32_t scale = gyro_scaler[0]; /* 125 dpds */
 
@@ -427,7 +432,8 @@ static int generate_gravity_output(const uint8_t *buffer, int count, uint16_t gr
 				   void *data_out)
 {
 	struct sensor_three_axis_data *out = data_out;
-	const struct lsm6dsvxxx_fifo_data *edata = (const struct lsm6dsvxxx_fifo_data *)buffer;
+	const struct lsm6dsvxxx_fifo_data *edata =
+		CONTAINER_OF(header, struct lsm6dsvxxx_fifo_data, header);
 	const struct lsm6dsvxxx_config *cfg = header->cfg;
 	float32_t x, y, z;
 
@@ -623,20 +629,20 @@ static int lsm6dsvxxx_decode_sample(const uint8_t *buffer, struct sensor_chan_sp
 
 		if (chan_spec.chan_type == SENSOR_CHAN_ACCEL_XYZ) {
 			out->readings[0].x =
-			       Q31_SHIFT_MICROVAL(scale * edata->accel[0], out->shift);
+			       Q31_SHIFT_MICROVAL((int64_t)scale * edata->accel[0], out->shift);
 			out->readings[0].y =
-			       Q31_SHIFT_MICROVAL(scale * edata->accel[1], out->shift);
+			       Q31_SHIFT_MICROVAL((int64_t)scale * edata->accel[1], out->shift);
 			out->readings[0].z =
-			       Q31_SHIFT_MICROVAL(scale * edata->accel[2], out->shift);
+			       Q31_SHIFT_MICROVAL((int64_t)scale * edata->accel[2], out->shift);
 		} else if (chan_spec.chan_type == SENSOR_CHAN_ACCEL_X) {
 			out_q31->readings[0].value =
-			       Q31_SHIFT_MICROVAL(scale * edata->accel[0], out->shift);
+			       Q31_SHIFT_MICROVAL((int64_t)scale * edata->accel[0], out->shift);
 		} else if (chan_spec.chan_type == SENSOR_CHAN_ACCEL_Y) {
 			out_q31->readings[0].value =
-			       Q31_SHIFT_MICROVAL(scale * edata->accel[1], out->shift);
+			       Q31_SHIFT_MICROVAL((int64_t)scale * edata->accel[1], out->shift);
 		} else if (chan_spec.chan_type == SENSOR_CHAN_ACCEL_Z) {
 			out_q31->readings[0].value =
-			       Q31_SHIFT_MICROVAL(scale * edata->accel[2], out->shift);
+			       Q31_SHIFT_MICROVAL((int64_t)scale * edata->accel[2], out->shift);
 		} else {
 			return -ENOTSUP;
 		}

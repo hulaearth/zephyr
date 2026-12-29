@@ -203,6 +203,8 @@ static void bcm2711_i2c_transaction(const struct device *dev, bool repeated_star
 static int bcm2711_i2c_transfer(const struct device *dev, struct i2c_msg *msgs, uint8_t num_msgs,
 				uint16_t i2c_addr)
 {
+	DEVICE_DT_INST_ASSUME_ANY(dev);
+
 	struct bcm2711_i2c_data *data = dev->data;
 	int ret;
 
@@ -233,6 +235,8 @@ static int bcm2711_i2c_transfer(const struct device *dev, struct i2c_msg *msgs, 
 
 static void bcm2711_i2c_isr(const struct device *dev)
 {
+	DEVICE_DT_INST_ASSUME_ANY(dev);
+
 	struct bcm2711_i2c_data *data = dev->data;
 	uint32_t status;
 
@@ -275,6 +279,8 @@ static void bcm2711_i2c_isr(const struct device *dev)
 
 static int bcm2711_i2c_configure(const struct device *dev, uint32_t dev_config)
 {
+	DEVICE_DT_INST_ASSUME_ANY(dev);
+
 	const struct bcm2711_i2c_config *config = dev->config;
 	uint32_t divider, edge_delay, pclk;
 	int ret;
@@ -334,6 +340,8 @@ static int bcm2711_i2c_bitbang_get_sda(void *io_context)
 
 static int bcm2711_i2c_recover_bus(const struct device *dev)
 {
+	DEVICE_DT_INST_ASSUME_ANY(dev);
+
 	const struct bcm2711_i2c_config *config = dev->config;
 	struct bcm2711_i2c_data *data = dev->data;
 	struct i2c_bitbang bitbang_ctx;
@@ -470,9 +478,9 @@ static DEVICE_API(i2c, bcm2711_i2c_driver_api) = {
 	}
 
 #define BCM2711_I2C_INIT(n)                                                                        \
-	DEVICE_DT_INST_DEFINE(n, &bcm2711_i2c_init, NULL, &bcm2711_i2c_data_##n,                   \
-			      &bcm2711_i2c_config_##n, POST_KERNEL, CONFIG_I2C_INIT_PRIORITY,      \
-			      &bcm2711_i2c_driver_api);
+	I2C_DEVICE_DT_INST_DEFINE(n, bcm2711_i2c_init, NULL, &bcm2711_i2c_data_##n,                \
+				  &bcm2711_i2c_config_##n, POST_KERNEL, CONFIG_I2C_INIT_PRIORITY,  \
+				  &bcm2711_i2c_driver_api);
 
 #define BCM2711_I2C_INSTANTIATE(inst)                                                              \
 	BCM2711_I2C_PINCTRL_DEFINE(inst);                                                          \

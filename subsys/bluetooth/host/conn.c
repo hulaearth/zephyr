@@ -46,11 +46,11 @@
 #include "att_internal.h"
 #include "buf_view.h"
 #include "classic/conn_br_internal.h"
-#include "classic/sco_internal.h"
 #include "classic/ssp.h"
 #include "common/assert.h"
 #include "common/bt_str.h"
 #include "conn_internal.h"
+#include "classic/sco_internal.h"
 #include "direction_internal.h"
 #include "gatt_gap_svc_validate.h"
 #include "hci_core.h"
@@ -102,6 +102,44 @@ static void tx_complete_work(struct k_work *work);
 
 void bt_tx_irq_raise(void);
 
+#if defined(CONFIG_BT_TAK)
+/* Protects the key that bt_conn_le_tak_set() stored (bt_conn.le.tak, BT_CONN_LE_TAK_PRESENT) and
+ * the state of an encryption with a TAK (BT_CONN_LE_TAK_ENC_CLAIMED, BT_CONN_LE_TAK_ENC_PENDING):
+ * the application sets them, encrypt_change(), le_ltk_request() and the disconnection end
+ * them.
+ */
+static struct k_spinlock tak_lock;
+
+void bt_conn_le_tak_enc_done(struct bt_conn *conn)
+{
+	k_spinlock_key_t key = k_spin_lock(&tak_lock);
+
+	atomic_clear_bit(conn->flags, BT_CONN_LE_TAK_ENC_CLAIMED);
+	atomic_clear_bit(conn->flags, BT_CONN_LE_TAK_ENC_PENDING);
+
+	k_spin_unlock(&tak_lock, key);
+}
+#endif /* CONFIG_BT_TAK */
+
+#if defined(CONFIG_BT_TAK) && defined(CONFIG_BT_PERIPHERAL)
+/* Forget a key that bt_conn_le_tak_set() stored for the Central to use. */
+static void tak_discard(struct bt_conn *conn)
+{
+	k_spinlock_key_t key = k_spin_lock(&tak_lock);
+
+	if (atomic_test_and_clear_bit(conn->flags, BT_CONN_LE_TAK_PRESENT)) {
+		(void)memset(conn->le.tak, 0, sizeof(conn->le.tak));
+	}
+
+	k_spin_unlock(&tak_lock, key);
+}
+#else
+static void tak_discard(struct bt_conn *conn)
+{
+	ARG_UNUSED(conn);
+}
+#endif /* CONFIG_BT_TAK && CONFIG_BT_PERIPHERAL */
+
 /* Group Connected BT_CONN only in this */
 #if defined(CONFIG_BT_CONN)
 static void notify_recycled_conn_slot(void);
@@ -138,6 +176,62 @@ static struct bt_conn_tx conn_tx[CONFIG_BT_BUF_ACL_TX_COUNT];
 #if defined(CONFIG_BT_CLASSIC)
 static struct bt_conn sco_conns[CONFIG_BT_MAX_SCO_CONN];
 #endif /* CONFIG_BT_CLASSIC */
+
+/* Helpers for the HCI command operation of a connection, conn->disconnect_op.
+ *
+ * A pending operation holds a reference to its connection. No pointer stores
+ * that reference: the operation is a member of the connection, and the
+ * completion function finds the connection with CONTAINER_OF(). Only these
+ * three functions handle the reference: conn_hci_send() takes it,
+ * conn_hci_cancel() releases it when the cancel succeeds, and conn_hci_take()
+ * passes it to the completion function.
+ */
+
+/* Send a command through the operation of the connection. The caller keeps
+ * its own reference. If 0 is returned, the operation holds a reference of its
+ * own to the connection until it completes or is cancelled.
+ */
+static int conn_hci_send(struct bt_conn *conn, const struct bt_hci_cmd_desc *desc)
+{
+	/* Take a reference for the operation, which may complete before the
+	 * call below returns. The caller has a reference, so bt_conn_ref()
+	 * will never return NULL.
+	 */
+	struct bt_conn *ref = bt_conn_ref(conn);
+	int err;
+
+	__ASSERT_NO_MSG(ref != NULL);
+
+	err = bt_hci_cmd_send_cb(&conn->disconnect_op, desc);
+	if (err != 0) {
+		/* This call queued nothing, so release the reference taken for it */
+		bt_conn_unref(ref);
+	}
+
+	return err;
+}
+
+/* Try to cancel the command of the connection. If the cancel succeeds, the
+ * completion function is not called and the operation's reference is released
+ * here. It is not the last reference, as the caller holds its own. Otherwise
+ * the command completes as usual: with -ECANCELED if its encoder was running,
+ * or with the controller's response if it has been passed to the driver.
+ */
+static void conn_hci_cancel(struct bt_conn *conn)
+{
+	if (bt_hci_cmd_op_cancel(&conn->disconnect_op) == 0) {
+		bt_conn_unref(conn);
+	}
+}
+
+/* Get the connection of a completed operation, for the completion function.
+ * As with bt_conn_take(), the operation's reference moves to the caller,
+ * which releases it with bt_conn_unref(). The reference count does not change.
+ */
+static struct bt_conn *conn_hci_take(struct bt_hci_cmd_op *op)
+{
+	return CONTAINER_OF(op, struct bt_conn, disconnect_op);
+}
 #endif /* CONFIG_BT_CONN */
 
 #if defined(CONFIG_BT_CONN_TX)
@@ -222,6 +316,15 @@ int bt_conn_iso_init(void)
 struct k_sem *bt_conn_get_pkts(struct bt_conn *conn)
 {
 #if defined(CONFIG_BT_CLASSIC)
+#if defined(CONFIG_BT_VOICE_OVER_HCI)
+	if (bt_conn_is_sco(conn)) {
+		if (bt_dev.br.sco_mtu != 0) {
+			return &bt_dev.br.sco_pkts;
+		}
+		return NULL;
+	}
+#endif /* CONFIG_BT_VOICE_OVER_HCI */
+
 	if (bt_conn_is_br(conn) || !bt_dev.le.acl_mtu) {
 		return &bt_dev.br.pkts;
 	}
@@ -283,7 +386,56 @@ static void tx_free(struct bt_conn_tx *tx)
 	k_fifo_put(&free_tx, tx);
 }
 
+/* The caller holds conn->tx_lock to serialize with disconnect cleanup. */
+static sys_snode_t *tx_pending_take(struct bt_conn *conn, struct bt_conn_tx *tx)
+{
+	sys_snode_t *node;
+
+	if (tx == NULL) {
+		node = sys_slist_get(&conn->tx_pending);
+	} else {
+		node = sys_slist_find_and_remove(&conn->tx_pending, &tx->node) ? &tx->node : NULL;
+	}
+
+	if (node != NULL) {
+		__ASSERT_NO_MSG(atomic_get(&conn->in_ll));
+		atomic_dec(&conn->in_ll);
+	}
+
+	return node;
+}
+
 #if defined(CONFIG_BT_CONN_TX)
+static bool tx_complete_one(struct bt_conn *conn, struct bt_conn_tx *tx)
+{
+	k_spinlock_key_t key = k_spin_lock(&conn->tx_lock);
+	sys_snode_t *node = tx_pending_take(conn, tx);
+
+	if (node != NULL) {
+		sys_slist_append(&conn->tx_complete, node);
+	}
+	k_spin_unlock(&conn->tx_lock, key);
+
+	if (node == NULL) {
+		return false;
+	}
+
+	k_sem_give(bt_conn_get_pkts(conn));
+	bt_conn_tx_notify(conn, false);
+	return true;
+}
+
+void bt_conn_tx_complete(struct bt_conn *conn, uint16_t count)
+{
+	while (count--) {
+		if (!tx_complete_one(conn, NULL)) {
+			LOG_ERR("packets count mismatch");
+			__ASSERT_NO_MSG(0);
+			break;
+		}
+	}
+}
+
 static struct k_work_q *tx_notify_workqueue_get(void)
 {
 #if defined(CONFIG_BT_CONN_TX_NOTIFY_WQ)
@@ -302,17 +454,17 @@ static void tx_notify_process(struct bt_conn *conn)
 
 	while (1) {
 		struct bt_conn_tx *tx = NULL;
-		unsigned int key;
+		k_spinlock_key_t key;
 		bt_conn_tx_cb_t cb;
 		void *user_data;
 
-		key = irq_lock();
+		key = k_spin_lock(&conn->tx_lock);
 		if (!sys_slist_is_empty(&conn->tx_complete)) {
 			const sys_snode_t *node = sys_slist_get_not_empty(&conn->tx_complete);
 
 			tx = CONTAINER_OF(node, struct bt_conn_tx, node);
 		}
-		irq_unlock(key);
+		k_spin_unlock(&conn->tx_lock, key);
 
 		if (!tx) {
 			return;
@@ -346,6 +498,14 @@ void bt_conn_tx_notify(struct bt_conn *conn, bool wait_for_completion)
 #if defined(CONFIG_BT_CONN_TX)
 	/* Ensure that function is called only from a single context. */
 	if (k_current_get() == k_work_queue_thread_get(tx_notify_workqueue_get())) {
+		/* What the queued work would do is done here, and a TX context
+		 * completed later queues it again. Running work is this context
+		 * itself, and cancelling it would refuse the next submission.
+		 */
+		if ((k_work_busy_get(&conn->tx_complete_work) & K_WORK_RUNNING) == 0) {
+			(void)k_work_cancel(&conn->tx_complete_work);
+		}
+
 		tx_notify_process(conn);
 	} else {
 		struct k_work_sync sync;
@@ -362,6 +522,17 @@ void bt_conn_tx_notify(struct bt_conn *conn, bool wait_for_completion)
 	ARG_UNUSED(conn);
 	ARG_UNUSED(wait_for_completion);
 #endif /* CONFIG_BT_CONN_TX */
+}
+
+/* An ACL connection sends its HCI Disconnect as an operation, without
+ * waiting. The other types still wait for the command. An ISO channel changes
+ * its own state only after a successful call, so an asynchronous Disconnect of
+ * an ISO channel would also have to restore that state when the controller
+ * rejects the command, which this operation does not do.
+ */
+static bool conn_disconnects_async(const struct bt_conn *conn)
+{
+	return bt_conn_is_le(conn) || bt_conn_is_br(conn);
 }
 
 struct bt_conn *bt_conn_new(struct bt_conn *conns, size_t size)
@@ -511,6 +682,9 @@ void bt_conn_recv(struct bt_conn *conn, struct net_buf *buf, uint8_t flags)
 	if (IS_ENABLED(CONFIG_BT_ISO_RX) && bt_conn_is_iso(conn)) {
 		bt_iso_recv(conn, buf, flags);
 		return;
+	} else if (IS_ENABLED(CONFIG_BT_VOICE_OVER_HCI) && bt_conn_is_sco(conn)) {
+		bt_sco_recv(conn, buf, flags);
+		return;
 	} else if (IS_ENABLED(CONFIG_BT_CONN)) {
 		bt_acl_recv(conn, buf, flags);
 	} else {
@@ -547,6 +721,11 @@ static int send_acl(struct bt_conn *conn, struct net_buf *buf, uint8_t flags)
 	case FRAG_START:
 	case FRAG_SINGLE:
 		flags = BT_ACL_START_NO_FLUSH;
+#if defined(CONFIG_BT_CLASSIC)
+		if (conn->type == BT_CONN_TYPE_BR && conn->br.tx_pdu_flushable) {
+			flags = BT_ACL_START;
+		}
+#endif /* CONFIG_BT_CLASSIC */
 		break;
 	case FRAG_CONT:
 	case FRAG_END:
@@ -623,9 +802,40 @@ static int send_iso(struct bt_conn *conn, struct net_buf *buf, uint8_t flags)
 	return bt_send(buf);
 }
 
+static int send_sco(struct bt_conn *conn, struct net_buf *buf, uint8_t flags)
+{
+#if defined(CONFIG_BT_VOICE_OVER_HCI)
+	struct bt_hci_sco_hdr *hdr;
+
+	switch (flags) {
+	case FRAG_SINGLE:
+		break;
+	default:
+		LOG_ERR("Partial packet is unsupported");
+		return -EINVAL;
+	}
+
+	hdr = net_buf_push(buf, sizeof(*hdr));
+	hdr->handle = sys_cpu_to_le16(bt_sco_handle_pack(conn->handle, 0));
+	hdr->len = buf->len - sizeof(*hdr);
+
+	net_buf_push_u8(buf, BT_HCI_H4_SCO);
+
+	return bt_send(buf);
+#else
+	return -ENOTSUP;
+#endif /* CONFIG_BT_VOICE_OVER_HCI */
+}
+
 static inline uint16_t conn_mtu(struct bt_conn *conn)
 {
 #if defined(CONFIG_BT_CLASSIC)
+#if defined(CONFIG_BT_VOICE_OVER_HCI)
+	if (bt_conn_is_sco(conn)) {
+		return bt_dev.br.sco_mtu;
+	}
+#endif /* CONFIG_BT_VOICE_OVER_HCI */
+
 	if (bt_conn_is_br(conn) || (!bt_conn_is_iso(conn) && !bt_dev.le.acl_mtu)) {
 		return bt_dev.br.mtu;
 	}
@@ -647,6 +857,11 @@ static bool is_iso_tx_conn(struct bt_conn *conn)
 	return IS_ENABLED(CONFIG_BT_ISO_TX) && bt_conn_is_iso(conn);
 }
 
+static bool is_sco_conn(struct bt_conn *conn)
+{
+	return IS_ENABLED(CONFIG_BT_VOICE_OVER_HCI) && bt_conn_is_sco(conn);
+}
+
 static bool is_acl_conn(struct bt_conn *conn)
 {
 	return bt_conn_is_le(conn) || bt_conn_is_br(conn);
@@ -666,6 +881,8 @@ static int send_buf(struct bt_conn *conn, struct net_buf *buf,
 {
 	struct net_buf *frag = NULL;
 	struct bt_conn_tx *tx = NULL;
+	k_spinlock_key_t key;
+	bool pending;
 	uint8_t flags;
 	int err;
 
@@ -757,25 +974,37 @@ static int send_buf(struct bt_conn *conn, struct net_buf *buf,
 	 * event and our handler will be confused that there is no corresponding
 	 * callback node in the `tx_pending` list.
 	 */
+	key = k_spin_lock(&conn->tx_lock);
 	atomic_inc(&conn->in_ll);
 	sys_slist_append(&conn->tx_pending, &tx->node);
+	k_spin_unlock(&conn->tx_lock, key);
 
 	if (is_iso_tx_conn(conn)) {
 		err = send_iso(conn, frag, flags);
 	} else if (is_acl_conn(conn)) {
 		err = send_acl(conn, frag, flags);
+	} else if (IS_ENABLED(CONFIG_BT_VOICE_OVER_HCI) && is_sco_conn(conn)) {
+		err = send_sco(conn, frag, flags);
 	} else {
 		err = -EINVAL; /* asserts may be disabled */
 		__ASSERT(false, "Invalid connection type %u", conn->type);
 	}
 
 	if (!err) {
+#if defined(CONFIG_BT_VOICE_OVER_HCI)
+		if (is_sco_conn(conn) && !bt_dev.br.sco_h2c_fc_enabled) {
+			/* No NoCP event is expected. A priority disconnect may have
+			 * already reclaimed this TX context while the driver was sending.
+			 */
+			(void)tx_complete_one(conn, tx);
+		}
+#endif /* CONFIG_BT_VOICE_OVER_HCI */
 		return 0;
 	}
 
-	/* Remove buf from pending list */
-	atomic_dec(&conn->in_ll);
-	(void)sys_slist_find_and_remove(&conn->tx_pending, &tx->node);
+	key = k_spin_lock(&conn->tx_lock);
+	pending = tx_pending_take(conn, tx) != NULL;
+	k_spin_unlock(&conn->tx_lock, key);
 
 	LOG_ERR("Unable to send to driver (err %d)", err);
 
@@ -789,8 +1018,10 @@ static int send_buf(struct bt_conn *conn, struct net_buf *buf,
 	 * be reachable. Make sure that we don't try to use the
 	 * destroyed context later.
 	 */
-	conn_tx_destroy(conn, tx);
-	k_sem_give(bt_conn_get_pkts(conn));
+	if (pending) {
+		conn_tx_destroy(conn, tx);
+		k_sem_give(bt_conn_get_pkts(conn));
+	}
 
 	/* Merge HCI driver errors */
 	return -EIO;
@@ -1244,11 +1475,13 @@ static void tx_failure_handler(struct k_work *work)
 {
 	ARG_UNUSED(work);
 
-	bt_conn_foreach(BT_CONN_TYPE_ALL, disconnect_after_tx_failure, NULL);
+	bt_conn_foreach(BT_CONN_TYPE_ISO | BT_CONN_TYPE_SCO, disconnect_after_tx_failure, NULL);
 }
 
-/* Disconnecting waits for an HCI command, which the TX processor may not do:
- * it holds the host lock, see tx_processor().
+/* Disconnecting a connection that is not an ACL connection waits for an HCI
+ * command. The TX processor must not wait for one, because it holds the host
+ * lock, see tx_processor(). In a build with only ACL connections, nothing
+ * uses this work item.
  */
 static K_WORK_DEFINE(tx_failure_work, tx_failure_handler);
 
@@ -1328,11 +1561,27 @@ void bt_conn_tx_processor(void)
 		}
 
 		LOG_ERR("Fatal error (%d). Disconnecting %p", err, conn);
+
+		/* The flag stops sending on the connection for as long as
+		 * it is connected. If the controller rejects the disconnect,
+		 * the completion of the request clears the flag and sending
+		 * resumes. For an ACL connection the request neither blocks
+		 * nor allocates, which the TX processor must not do. Other
+		 * connection types are disconnected from the Bluetooth
+		 * workqueue.
+		 */
 		atomic_set_bit(conn->flags, BT_CONN_TX_FAILED);
-		err = bt_work_submit(&tx_failure_work);
+		if (conn_disconnects_async(conn)) {
+			err = bt_conn_disconnect(conn, BT_HCI_ERR_REMOTE_USER_TERM_CONN);
+		} else if (IS_ENABLED(CONFIG_BT_ISO) || IS_ENABLED(CONFIG_BT_CLASSIC)) {
+			err = bt_work_submit(&tx_failure_work);
+		} else {
+			err = -ENOTSUP;
+		}
+
 		if (err < 0) {
 			/* Nothing is going to disconnect the connection */
-			LOG_ERR("Failed to submit the disconnect (err %d)", err);
+			LOG_ERR("Unable to disconnect %p (err %d)", conn, err);
 			atomic_clear_bit(conn->flags, BT_CONN_TX_FAILED);
 		}
 
@@ -1363,8 +1612,11 @@ static void process_unack_tx(struct bt_conn *conn)
 	while (1) {
 		struct bt_conn_tx *tx;
 		sys_snode_t *node;
+		k_spinlock_key_t key;
 
-		node = sys_slist_get(&conn->tx_pending);
+		key = k_spin_lock(&conn->tx_lock);
+		node = tx_pending_take(conn, NULL);
+		k_spin_unlock(&conn->tx_lock, key);
 
 		if (!node) {
 			bt_tx_irq_raise();
@@ -1375,7 +1627,6 @@ static void process_unack_tx(struct bt_conn *conn)
 
 		conn_tx_destroy(conn, tx);
 		k_sem_give(bt_conn_get_pkts(conn));
-		atomic_dec(&conn->in_ll);
 	}
 }
 
@@ -1408,31 +1659,17 @@ static struct bt_conn *conn_lookup_handle(struct bt_conn *conns, size_t size,
 	return NULL;
 }
 
-void bt_conn_set_state(struct bt_conn *conn, bt_conn_state_t state)
+/* Held for every write of conn->state, and for the check before it */
+static struct k_spinlock conn_state_lock;
+
+/* Run the exit and entry actions of a transition from old_state to state,
+ * after the new state has been stored
+ */
+static void conn_state_actions(struct bt_conn *conn, bt_conn_state_t old_state,
+			       bt_conn_state_t state)
 {
-	bt_conn_state_t old_state;
-
-	LOG_DBG("%s -> %s", state2str(conn->state), state2str(state));
-
-	if (conn->state == state) {
-		LOG_WRN("no transition %s", state2str(state));
-		return;
-	}
-
-	old_state = conn->state;
-	conn->state = state;
-
 	/* Actions needed for exiting the old state */
 	switch (old_state) {
-	case BT_CONN_DISCONNECTED:
-		/* Take a reference for the first state transition after
-		 * bt_conn_add_le() and keep it until reaching DISCONNECTED
-		 * again.
-		 */
-		if (!bt_conn_is_iso(conn)) {
-			bt_conn_ref(conn);
-		}
-		break;
 	case BT_CONN_INITIATING:
 		if (IS_ENABLED(CONFIG_BT_CENTRAL) && bt_conn_is_le(conn)) {
 			k_work_cancel_delayable(&conn->deferred_work);
@@ -1443,7 +1680,7 @@ void bt_conn_set_state(struct bt_conn *conn, bt_conn_state_t state)
 	}
 
 	/* Actions needed for entering the new state */
-	switch (conn->state) {
+	switch (state) {
 	case BT_CONN_CONNECTED:
 		if (bt_conn_is_sco(conn)) {
 			if (IS_ENABLED(CONFIG_BT_CLASSIC)) {
@@ -1476,12 +1713,22 @@ void bt_conn_set_state(struct bt_conn *conn, bt_conn_state_t state)
 
 		break;
 	case BT_CONN_DISCONNECTED:
+		if (bt_conn_is_le(conn)) {
+			tak_discard(conn);
+			bt_conn_le_tak_enc_done(conn);
+		}
+
 		/* The flag is not to carry over to the next connection on this
 		 * object, which is not always zeroed first: a central CIS keeps
 		 * its object.
 		 */
 		atomic_clear_bit(conn->flags, BT_CONN_TX_FAILED);
 #if defined(CONFIG_BT_CONN)
+		/* Cancel a disconnect request that has not been sent yet, as
+		 * it is no longer needed.
+		 */
+		conn_hci_cancel(conn);
+
 		if (bt_conn_is_sco(conn)) {
 			if (IS_ENABLED(CONFIG_BT_CLASSIC)) {
 				bt_sco_disconnected(conn);
@@ -1496,14 +1743,15 @@ void bt_conn_set_state(struct bt_conn *conn, bt_conn_state_t state)
 		 */
 		switch (old_state) {
 		case BT_CONN_DISCONNECT_COMPLETE:
-			/* Any previously scheduled deferred work now becomes invalid
-			 * so cancel it here, before we yield to tx thread.
-			 */
-			k_work_cancel_delayable(&conn->deferred_work);
-
 			bt_conn_tx_notify(conn, true);
 
 			bt_conn_reset_rx_state(conn);
+
+			/* deferred_work() is not cancelled first: cancelling it while it
+			 * runs, e.g. for a parameter update, makes the reschedule below
+			 * fail and the cleanup is lost. BT_CONN_CLEANUP marks it as due.
+			 */
+			atomic_set_bit(conn->flags, BT_CONN_CLEANUP);
 
 			LOG_DBG("trigger disconnect work");
 			bt_work_reschedule(&conn->deferred_work, K_NO_WAIT);
@@ -1579,24 +1827,24 @@ void bt_conn_set_state(struct bt_conn *conn, bt_conn_state_t state)
 	case BT_CONN_ADV_DIR_CONNECTABLE:
 		break;
 	case BT_CONN_INITIATING:
-		if (bt_conn_is_sco(conn)) {
-			break;
-		}
-		/*
-		 * Timer is needed only for LE. For other link types controller
-		 * will handle connection timeout.
+		/* The LE timeout is armed with the state. For other link types
+		 * the controller handles the connection timeout.
 		 */
-		if (IS_ENABLED(CONFIG_BT_CENTRAL) && bt_conn_is_le(conn) &&
-		    bt_dev.create_param.timeout != 0) {
-			bt_work_schedule(&conn->deferred_work,
-					 K_MSEC(10 * bt_dev.create_param.timeout));
-		}
-
 		break;
 	case BT_CONN_DISCONNECTING:
 		break;
 #endif /* CONFIG_BT_CONN */
 	case BT_CONN_DISCONNECT_COMPLETE:
+#if defined(CONFIG_BT_CONN)
+		/* The Bluetooth workqueue may not set BT_CONN_DISCONNECTED
+		 * for some time, for example when this runs on the priority
+		 * receive path. Until then, an encoded request could still be
+		 * sent when a command credit arrives, and by that time the
+		 * controller may have assigned the handle to a new connection.
+		 */
+		conn_hci_cancel(conn);
+#endif /* CONFIG_BT_CONN */
+
 		if (conn->err == BT_HCI_ERR_CONN_FAIL_TO_ESTAB) {
 			/* No ACK or data was ever received. The peripheral may be
 			 * unaware of the connection attempt.
@@ -1614,6 +1862,56 @@ void bt_conn_set_state(struct bt_conn *conn, bt_conn_state_t state)
 
 		break;
 	}
+}
+
+void bt_conn_set_state(struct bt_conn *conn, bt_conn_state_t state)
+{
+	bt_conn_state_t old_state;
+	k_spinlock_key_t key;
+
+	LOG_DBG("%s -> %s", state2str(conn->state), state2str(state));
+
+	/* Called concurrently from application threads, bt_disable() and the
+	 * Bluetooth workqueue, so the state is checked and changed under a
+	 * lock: only one caller runs the actions of a transition.
+	 */
+	key = k_spin_lock(&conn_state_lock);
+	old_state = conn->state;
+	conn->state = state;
+
+	if (old_state == state) {
+		k_spin_unlock(&conn_state_lock, key);
+		LOG_WRN("no transition %s", state2str(state));
+		return;
+	}
+
+	/* For a connection other than ISO, take a reference for the
+	 * transition out of DISCONNECTED and keep it until the connection is
+	 * DISCONNECTED again. It is taken under the lock, before another
+	 * caller can see the new state. The caller holds a reference, so the
+	 * count is not zero, and bt_conn_ref() cannot be used here because
+	 * its logging can block, which is not allowed under a spinlock.
+	 */
+	if (old_state == BT_CONN_DISCONNECTED && !bt_conn_is_iso(conn)) {
+		__ASSERT(atomic_get(&conn->ref) != 0, "Invalid conn %p", conn);
+
+		(void)atomic_inc(&conn->ref);
+	}
+
+#if defined(CONFIG_BT_CENTRAL)
+	/* Another thread may leave INITIATING, and cancel the timeout in its
+	 * exit actions, before this thread runs the entry actions, so arm
+	 * the create timeout under the lock instead.
+	 */
+	if (state == BT_CONN_INITIATING && bt_conn_is_le(conn) &&
+	    bt_dev.create_param.timeout != 0U) {
+		(void)bt_work_schedule(&conn->deferred_work,
+				       K_MSEC(10 * bt_dev.create_param.timeout));
+	}
+#endif /* CONFIG_BT_CENTRAL */
+	k_spin_unlock(&conn_state_lock, key);
+
+	conn_state_actions(conn, old_state, state);
 }
 
 struct bt_conn *bt_conn_lookup_handle(uint16_t handle, enum bt_conn_type type)
@@ -2031,15 +2329,67 @@ static int do_phy_update(struct bt_conn *conn)
 #if defined(CONFIG_BT_USER_PHY_UPDATE)
 	if (IS_ENABLED(CONFIG_BT_EXT_ADV)) {
 		/* If the current PHYs are already the preferred PHYs, no need to issue
-		 * a PHY update procedure.
+		 * a PHY update procedure. The current PHYs are BT_GAP_LE_PHY_* values,
+		 * so the preferred PHY is converted to the same before comparing.
 		 */
-		if (conn->le.phy.tx_phy == phy && conn->le.phy.rx_phy == phy) {
+		const uint8_t gap_phy = bt_get_phy(phy);
+
+		if (conn->le.phy.tx_phy == gap_phy && conn->le.phy.rx_phy == gap_phy) {
 			return 0;
 		}
 	}
 #endif
 
 	return bt_le_set_phy(conn, 0U, pref, pref, BT_HCI_LE_PHY_CODED_ANY);
+}
+
+/* Default T_IFS; any value up to it is acceptable. */
+#define AUTO_FRAME_SPACE_MAX_US 150U
+
+static int do_frame_space_update(struct bt_conn *conn)
+{
+	struct bt_conn_le_frame_space_update_param param = {
+		.spacing_types = BT_CONN_LE_FRAME_SPACE_TYPES_MASK_ACL_IFS,
+		.frame_space_min = 0U,
+		.frame_space_max = AUTO_FRAME_SPACE_MAX_US,
+	};
+	/* Peer features may not be exchanged yet when the auto procedures run. */
+	const bool peer_known = atomic_test_bit(conn->flags, BT_CONN_LE_FEATURES_EXCHANGED);
+
+	if ((conn->role == BT_HCI_ROLE_CENTRAL &&
+	     !IS_ENABLED(CONFIG_BT_AUTO_FRAME_SPACE_UPDATE_CENTRAL)) ||
+	    (conn->role == BT_HCI_ROLE_PERIPHERAL &&
+	     !IS_ENABLED(CONFIG_BT_AUTO_FRAME_SPACE_UPDATE_PERIPHERAL))) {
+		return 0;
+	}
+
+	if (!IS_ENABLED(CONFIG_BT_FRAME_SPACE_UPDATE) ||
+	    !BT_FEAT_LE_FRAME_SPACE_UPDATE_SET(bt_dev.le.features)) {
+		LOG_WRN("Frame Space Update not supported");
+		return 0;
+	}
+
+	if (IS_ENABLED(CONFIG_BT_AUTO_FRAME_SPACE_UPDATE_1M)) {
+		param.phys |= BT_HCI_LE_FRAME_SPACE_UPDATE_PHY_1M_MASK;
+	}
+
+	if (IS_ENABLED(CONFIG_BT_AUTO_FRAME_SPACE_UPDATE_2M) &&
+	    BT_FEAT_LE_PHY_2M(bt_dev.le.features) &&
+	    (!peer_known || BT_FEAT_LE_PHY_2M(conn->le.features))) {
+		param.phys |= BT_HCI_LE_FRAME_SPACE_UPDATE_PHY_2M_MASK;
+	}
+
+	if (IS_ENABLED(CONFIG_BT_AUTO_FRAME_SPACE_UPDATE_CODED) &&
+	    BT_FEAT_LE_PHY_CODED(bt_dev.le.features) &&
+	    (!peer_known || BT_FEAT_LE_PHY_CODED(conn->le.features))) {
+		param.phys |= BT_HCI_LE_FRAME_SPACE_UPDATE_PHY_CODED_MASK;
+	}
+
+	if (param.phys == 0U) {
+		return 0;
+	}
+
+	return bt_conn_le_frame_space_update(conn, &param);
 }
 
 static bool can_initiate_feature_exchange(struct bt_conn *conn)
@@ -2119,6 +2469,18 @@ static void perform_auto_initiated_procedures(struct bt_conn *conn, void *unused
 		}
 	}
 
+	if (IS_ENABLED(CONFIG_BT_AUTO_FRAME_SPACE_UPDATE)) {
+		err = do_frame_space_update(conn);
+		if (err != 0) {
+			/* Expected if the peer does not support Frame Space Update. */
+			LOG_WRN("Failed LE Frame Space Update (%d)", err);
+		}
+
+		if (conn->state != BT_CONN_CONNECTED) {
+			return;
+		}
+	}
+
 	/* Data length should be automatically updated to the maximum by the
 	 * controller. Not updating it is a quirk and this is the workaround.
 	 */
@@ -2142,6 +2504,7 @@ static void perform_auto_initiated_procedures(struct bt_conn *conn, void *unused
  * - read remote features
  * - read remote version
  * - update PHY
+ * - update frame space
  * - update data length
  */
 static void auto_initiated_procedures(struct k_work *unused)
@@ -2167,6 +2530,39 @@ void bt_conn_connected(struct bt_conn *conn)
 }
 
 #if defined(CONFIG_BT_CLASSIC)
+void bt_conn_br_refuse(struct bt_conn *conn, uint8_t reason)
+{
+	int err;
+
+	/* Before the state that lets the priority handler find the handle and
+	 * set the reason of the disconnection.
+	 */
+	conn->err = reason;
+
+	/* Not the connected state, which would let the application use the
+	 * connection while the controller handles the command.
+	 */
+	bt_conn_set_state(conn, BT_CONN_DISCONNECTING);
+
+	err = bt_hci_disconnect(conn->handle, reason);
+	if (err != 0) {
+		LOG_WRN("Failed to disconnect (err %d)", err);
+
+		/* Most likely the link went down during the check, before
+		 * hci_disconn_complete_prio() could find the connection. Take it
+		 * down here; deferred_work() notifies the disconnection after
+		 * this returns.
+		 */
+		if (conn->state == BT_CONN_DISCONNECTING) {
+			bt_conn_set_state(conn, BT_CONN_DISCONNECT_COMPLETE);
+			bt_conn_set_state(conn, BT_CONN_DISCONNECTED);
+		}
+	}
+
+	/* The peer can send until the link is down, so L2CAP is not started */
+	notify_connected(conn);
+}
+
 void bt_conn_br_role_changed(struct bt_conn *conn, uint8_t status)
 {
 	BT_CONN_CB_DYNAMIC_FOREACH(callback) {
@@ -2198,20 +2594,187 @@ void bt_conn_br_packet_type_changed(struct bt_conn *conn, uint8_t status, uint16
 }
 #endif
 
+static bool disconnect_reason_valid(uint8_t reason)
+{
+	switch (reason) {
+	case BT_HCI_ERR_AUTH_FAIL:
+	case BT_HCI_ERR_REMOTE_USER_TERM_CONN:
+	case BT_HCI_ERR_REMOTE_LOW_RESOURCES:
+	case BT_HCI_ERR_REMOTE_POWER_OFF:
+	case BT_HCI_ERR_UNSUPP_REMOTE_FEATURE:
+	case BT_HCI_ERR_PAIRING_NOT_SUPPORTED:
+	case BT_HCI_ERR_UNACCEPT_CONN_PARAM:
+		return true;
+	default:
+		return false;
+	}
+}
+
+/* Change the state from "from" to "to", but only if the state is still
+ * "from". Disconnection Complete is handled in the priority receive path,
+ * which can preempt this thread between a check and a write of the state,
+ * and moves the connection to BT_CONN_DISCONNECT_COMPLETE.
+ * bt_conn_set_state() holds the same lock when it writes the state.
+ */
+static bool conn_state_swap(struct bt_conn *conn, bt_conn_state_t from, bt_conn_state_t to)
+{
+	k_spinlock_key_t key;
+	bool swapped;
+
+	key = k_spin_lock(&conn_state_lock);
+
+	swapped = (conn->state == from);
+	if (swapped) {
+		conn->state = to;
+	}
+
+	k_spin_unlock(&conn_state_lock, key);
+
+	if (swapped) {
+		LOG_DBG("%s -> %s", state2str(from), state2str(to));
+	}
+
+	return swapped;
+}
+
+static int disconnect_encode(struct net_buf *buf, struct bt_hci_cmd_op *op)
+{
+	/* The operation is pending, so its reference keeps the connection valid */
+	const struct bt_conn *conn = CONTAINER_OF(op, struct bt_conn, disconnect_op);
+	struct bt_hci_cp_disconnect *cp;
+
+	/* The connection may have been disconnected, or returned to connected,
+	 * since the request was queued.
+	 */
+	if (conn->state != BT_CONN_DISCONNECTING) {
+		return -ENOTCONN;
+	}
+
+	cp = net_buf_add(buf, sizeof(*cp));
+	cp->handle = sys_cpu_to_le16(conn->handle);
+	cp->reason = conn->disconnect_reason;
+
+	return 0;
+}
+
+/* Handle the result of the HCI Disconnect command. On success there is
+ * nothing to do, as the Disconnection Complete event follows.
+ */
+static void disconnect_done(struct bt_hci_cmd_op *op, int result)
+{
+	/* Takes over the operation's reference, which is released below */
+	struct bt_conn *conn = conn_hci_take(op);
+
+	/* Apply the policy of a synchronous Disconnect to the negative
+	 * results, such as a controller that has stopped responding. Keep
+	 * -ECANCELED, from a request that was cancelled or no longer applied
+	 * when it was encoded, and the HCI status values for the checks below.
+	 */
+	if (result < 0 && result != -ECANCELED) {
+		result = bt_hci_cmd_op_result(op, result);
+	}
+
+	if (result == BT_HCI_ERR_UNKNOWN_CONN_ID) {
+		/* The controller has lost the connection without reporting
+		 * it, unless hci_disconn_complete_prio() has changed the state
+		 * in the meantime. conn_state_swap() checks and changes the
+		 * state atomically, so that the teardown does not run twice.
+		 */
+		if (conn_state_swap(conn, BT_CONN_DISCONNECTING, BT_CONN_DISCONNECT_COMPLETE)) {
+			LOG_WRN("conn %p is unknown to the controller", conn);
+			conn->err = BT_HCI_ERR_UNKNOWN_CONN_ID;
+			conn_state_actions(conn, BT_CONN_DISCONNECTING,
+					   BT_CONN_DISCONNECT_COMPLETE);
+			bt_hci_conn_lost(conn);
+		}
+	} else if (result > 0 || result == -EIO || result == -ENOBUFS) {
+		/* Rejected by the controller, or never sent to it: the link
+		 * is still up, unless a disconnection has happened in the
+		 * meantime. Only the state is restored, without the entry
+		 * actions of BT_CONN_CONNECTED, which would set the
+		 * connection up again. No callback is called, as nothing
+		 * has changed for the application.
+		 */
+		if (conn_state_swap(conn, BT_CONN_DISCONNECTING, BT_CONN_CONNECTED)) {
+			LOG_WRN("Unable to disconnect %p (%d)", conn, result);
+
+			/* Let the connection resume sending, even if the
+			 * disconnect was due to a failure to send. The TX
+			 * processor removed it from its ready list while it was
+			 * not connected, so add it back.
+			 */
+			atomic_clear_bit(conn->flags, BT_CONN_TX_FAILED);
+			bt_conn_data_ready(conn);
+		}
+	} else {
+		/* Accepted by the controller: the Disconnection Complete
+		 * event finishes the disconnection. Otherwise the Host is
+		 * shutting down or has given up on the controller, and
+		 * bt_disable() cleans up the connection.
+		 */
+	}
+
+	/* This may be the last reference */
+	bt_conn_unref(conn);
+}
+
+static const struct bt_hci_cmd_desc disconnect_cmd = {
+	.opcode = BT_HCI_OP_DISCONNECT,
+	.encode = disconnect_encode,
+	.done = disconnect_done,
+};
+
 static int conn_disconnect(struct bt_conn *conn, uint8_t reason)
 {
 	int err;
 
-	err = bt_hci_disconnect(conn->handle, reason);
-	if (err) {
-		return err;
+	if (!conn_disconnects_async(conn)) {
+		err = bt_hci_disconnect(conn->handle, reason);
+		if (err != 0) {
+			return err;
+		}
+
+		if (conn->state == BT_CONN_CONNECTED) {
+			bt_conn_set_state(conn, BT_CONN_DISCONNECTING);
+		}
+
+		return 0;
 	}
 
-	if (conn->state == BT_CONN_CONNECTED) {
-		bt_conn_set_state(conn, BT_CONN_DISCONNECTING);
+	if (!disconnect_reason_valid(reason)) {
+		return -EINVAL;
 	}
 
-	return 0;
+	/* Set up the state and the reason, which the completion relies on,
+	 * before the request is queued, as it may complete immediately. The
+	 * state is only changed if the connection is still connected: it may
+	 * have been disconnected after the caller found it connected.
+	 */
+	if (!conn_state_swap(conn, BT_CONN_CONNECTED, BT_CONN_DISCONNECTING)) {
+		return -ENOTCONN;
+	}
+
+	conn->disconnect_reason = reason;
+
+	err = conn_hci_send(conn, &disconnect_cmd);
+	if (err == 0) {
+		return 0;
+	}
+
+	if (err == -EBUSY) {
+		/* A disconnect has already been requested */
+		return 0;
+	}
+
+	/* Nothing was queued. If the state is no longer DISCONNECTING, the
+	 * connection was disconnected in the meantime, and the caller is told
+	 * so.
+	 */
+	if (!conn_state_swap(conn, BT_CONN_DISCONNECTING, BT_CONN_CONNECTED)) {
+		err = -ENOTCONN;
+	}
+
+	return err;
 }
 
 int bt_conn_disconnect(struct bt_conn *conn, uint8_t reason)
@@ -2220,9 +2783,6 @@ int bt_conn_disconnect(struct bt_conn *conn, uint8_t reason)
 	case BT_CONN_SCAN_BEFORE_INITIATING:
 		conn->err = reason;
 		bt_conn_set_state(conn, BT_CONN_DISCONNECTED);
-		if (IS_ENABLED(CONFIG_BT_CENTRAL)) {
-			return bt_le_scan_user_add(BT_LE_SCAN_USER_CONN);
-		}
 		return 0;
 	case BT_CONN_INITIATING:
 		if (bt_conn_is_le(conn)) {
@@ -2493,7 +3053,8 @@ static struct bt_conn *conn_lookup_sco(struct bt_conn *conn)
 			continue;
 		}
 
-		if (sco->sco.acl == conn) {
+		/* The type tells that the object has been set up that far */
+		if (bt_conn_is_sco(sco) && sco->sco.acl == conn) {
 			return sco;
 		}
 
@@ -2513,17 +3074,25 @@ static void deferred_work(struct k_work *work)
 	LOG_DBG("conn %p", conn);
 
 	if (conn->state == BT_CONN_DISCONNECTED) {
-#if defined(CONFIG_BT_ISO_UNICAST)
-		bool acl_coupled_with_cis;
+		/* This work also runs when one of its timeouts (e.g. the parameter
+		 * update after connecting) expires after the state became DISCONNECTED
+		 * but before bt_conn_set_state() set BT_CONN_CLEANUP: no cleanup yet.
+		 */
+		if (!atomic_test_bit(conn->flags, BT_CONN_CLEANUP)) {
+			return;
+		}
 
-		if (bt_conn_is_iso(conn)) {
+		if (IS_ENABLED(CONFIG_BT_ISO) && bt_conn_is_iso(conn)) {
 			/* bt_iso_disconnected is responsible for unref'ing the
 			 * connection pointer, as it is conditional on whether
 			 * the connection is a central or peripheral.
 			 */
+			atomic_clear_bit(conn->flags, BT_CONN_CLEANUP);
 			bt_iso_disconnected(conn);
 			return;
 		}
+#if defined(CONFIG_BT_ISO_UNICAST)
+		bool acl_coupled_with_cis;
 
 		/* Mark all CIS still associated with the ACL conn as disconnecting.
 		 * If any CIS are associated with the ACL, we postpone the disconnect work until
@@ -2569,18 +3138,52 @@ static void deferred_work(struct k_work *work)
 			struct bt_sco_chan *chan = sco->sco.chan;
 
 			if (chan != NULL) {
-				bt_sco_chan_set_state(chan,
-						      BT_SCO_STATE_DISCONNECTING);
+				bt_sco_chan_set_state(chan, BT_SCO_STATE_DISCONNECTING);
 			}
 
-			bt_sco_cleanup_acl(sco);
+			if (sco->state == BT_CONN_CONNECTED ||
+			    sco->state == BT_CONN_DISCONNECTING ||
+			    sco->state == BT_CONN_INITIATING) {
+				/* Inherit the ACL disconnect reason if the SCO disconnect complete
+				 * event is not notified.
+				 */
+				sco->err = conn->err;
+			}
+
+			if (sco->state == BT_CONN_CONNECTED ||
+			    sco->state == BT_CONN_DISCONNECTING) {
+				bt_conn_set_state(sco, BT_CONN_DISCONNECT_COMPLETE);
+			}
+
+			/* Finish SCO teardown when its ACL goes down. An SCO still being set up
+			 * has no handle, so no Disconnection Complete event can tear it down.
+			 */
+			if (sco->state != BT_CONN_DISCONNECTED) {
+				bt_conn_set_state(sco, BT_CONN_DISCONNECTED);
+			} else {
+				bt_sco_cleanup_acl(sco);
+				if (chan != NULL) {
+					bt_sco_chan_set_state(chan, BT_SCO_STATE_DISCONNECTED);
+				}
+			}
 
 			bt_conn_unref(sco);
 			sco = conn_lookup_sco(conn);
 		}
 #endif /* CONFIG_BT_CLASSIC */
+		/* Cleared only here, so that the run that waits for a CIS above
+		 * leaves it set for the run that completes the cleanup.
+		 */
+		atomic_clear_bit(conn->flags, BT_CONN_CLEANUP);
 		bt_l2cap_disconnected(conn);
 		notify_disconnected(conn);
+
+		/* The application can keep this object, while the keys can be cleared and their
+		 * slot reused for another peer.
+		 */
+		if (bt_conn_is_le(conn)) {
+			conn->le.keys = NULL;
+		}
 
 		/* Release the reference we took for the very first
 		 * state transition.
@@ -2662,31 +3265,31 @@ static struct bt_conn *sco_conn_new(void)
 	return bt_conn_new(sco_conns, ARRAY_SIZE(sco_conns));
 }
 
-struct bt_conn *bt_conn_lookup_addr_sco(const bt_addr_t *peer)
+struct bt_conn *bt_conn_lookup_index_sco(uint8_t index)
 {
-	int i;
-
-	for (i = 0; i < ARRAY_SIZE(sco_conns); i++) {
-		struct bt_conn *conn = bt_conn_ref(&sco_conns[i]);
-
-		if (!conn) {
-			continue;
-		}
-
-		if (!bt_conn_is_sco(conn)) {
-			bt_conn_unref(conn);
-			continue;
-		}
-
-		if (!bt_addr_eq(peer, &conn->sco.acl->br.dst)) {
-			bt_conn_unref(conn);
-			continue;
-		}
-
-		return conn;
+	if (index >= ARRAY_SIZE(sco_conns)) {
+		return NULL;
 	}
 
-	return NULL;
+	return bt_conn_ref(&sco_conns[index]);
+}
+
+struct bt_conn *bt_conn_lookup_addr_sco(const bt_addr_t *peer)
+{
+	struct bt_conn *acl = bt_conn_lookup_addr_br(peer);
+	struct bt_conn *sco;
+
+	if (acl == NULL) {
+		return NULL;
+	}
+
+	/* An object that has lost its ACL connection, which the application
+	 * can still hold a reference to, does not match.
+	 */
+	sco = conn_lookup_sco(acl);
+	bt_conn_unref(acl);
+
+	return sco;
 }
 
 struct bt_conn *bt_conn_lookup_addr_br(const bt_addr_t *peer)
@@ -2715,6 +3318,14 @@ struct bt_conn *bt_conn_lookup_addr_br(const bt_addr_t *peer)
 			continue;
 		}
 
+		/* The application can hold a reference to the object of a
+		 * connection that is gone while the peer connects again.
+		 */
+		if (conn->state == BT_CONN_DISCONNECTED) {
+			bt_conn_unref(conn);
+			continue;
+		}
+
 		return conn;
 	}
 
@@ -2735,7 +3346,15 @@ struct bt_conn *bt_conn_add_sco(const bt_addr_t *peer, int link_type)
 		return NULL;
 	}
 
+	bt_addr_copy(&sco_conn->sco.dst, peer);
 	sco_conn->type = BT_CONN_TYPE_SCO;
+
+#if defined(CONFIG_BT_VOICE_OVER_HCI)
+	sco_conn->tx_data_pull = sco_data_pull;
+	sco_conn->get_and_clear_cb = sco_get_and_clear_cb;
+	sco_conn->has_data = sco_has_data;
+	k_fifo_init(&sco_conn->sco.tx_queue);
+#endif /* CONFIG_BT_VOICE_OVER_HCI */
 
 	if (link_type == BT_HCI_SCO) {
 		if (BT_FEAT_LMP_ESCO_CAPABLE(bt_dev.features)) {
@@ -2820,10 +3439,21 @@ void bt_conn_identity_resolved(struct bt_conn *conn)
 	}
 }
 
+#endif /* CONFIG_BT_SMP */
+
+#if defined(CONFIG_BT_LE_ENCRYPTION)
+BUILD_ASSERT(offsetof(struct bt_hci_cp_le_start_encryption_v2, hdt_mic_length) ==
+	     sizeof(struct bt_hci_cp_le_start_encryption));
+
 int bt_conn_le_start_encryption(struct bt_conn *conn, uint8_t rand[8],
 				uint8_t ediv[2], const uint8_t *ltk, size_t len)
 {
-	struct bt_hci_cp_le_start_encryption *cp;
+	/* The v2 command has the same parameters as v1, followed by the HDT MIC length and
+	 * encryption type.
+	 */
+	struct bt_hci_cp_le_start_encryption_v2 *cp;
+	const bool v2 = IS_ENABLED(CONFIG_BT_LE_ENCRYPTION_KEY_SCHEDULE) &&
+			bt_dev_cmd_supported(BT_DEV_CMD_LE_START_ENCRYPTION_V2);
 	struct net_buf *buf;
 
 	if (len > sizeof(cp->ltk)) {
@@ -2835,9 +3465,9 @@ int bt_conn_le_start_encryption(struct bt_conn *conn, uint8_t rand[8],
 		return -ENOBUFS;
 	}
 
-	cp = net_buf_add(buf, sizeof(*cp));
+	cp = net_buf_add(buf, v2 ? sizeof(*cp) : sizeof(struct bt_hci_cp_le_start_encryption));
 	cp->handle = sys_cpu_to_le16(conn->handle);
-	(void)memcpy(cp->rand, rand, sizeof(cp->rand));
+	(void)memcpy(cp->rand_num, rand, sizeof(cp->rand_num));
 	(void)memcpy(cp->ediv, ediv, sizeof(cp->ediv));
 
 	memcpy(cp->ltk, ltk, len);
@@ -2845,11 +3475,181 @@ int bt_conn_le_start_encryption(struct bt_conn *conn, uint8_t rand[8],
 		(void)memset(cp->ltk + len, 0, sizeof(cp->ltk) - len);
 	}
 
-	return bt_hci_cmd_send_sync(BT_HCI_OP_LE_START_ENCRYPTION, buf, NULL);
-}
-#endif /* CONFIG_BT_SMP */
+	if (v2) {
+		/* The Host does not use the HDT PHY yet, so the MIC length only applies if the
+		 * link moves to HDT later. Use 128-bit, which would be the default if a v1
+		 * command was used with a Core v7 controller.
+		 */
+		cp->hdt_mic_length = BT_HCI_ENC_MIC_LENGTH_128BIT;
+		cp->encryption_type = BT_HCI_LE_ENC_TYPE_LTK;
 
-#if defined(CONFIG_BT_SMP) || defined(CONFIG_BT_CLASSIC)
+		return bt_hci_cmd_send_sync(BT_HCI_OP_LE_START_ENCRYPTION_V2,
+					    net_buf_take_plain(&buf), NULL);
+	}
+
+	return bt_hci_cmd_send_sync(BT_HCI_OP_LE_START_ENCRYPTION, net_buf_take_plain(&buf), NULL);
+}
+#endif /* CONFIG_BT_LE_ENCRYPTION */
+
+#if defined(CONFIG_BT_TAK)
+int bt_conn_le_non_paired_set(struct bt_conn *conn)
+{
+	int err = 0;
+
+	if (!bt_conn_is_le(conn)) {
+		return -EINVAL;
+	}
+
+	/* A Pairing Request or a disconnection handled between the checks and the flag would
+	 * leave SMP half way, or the flag on a connection that is gone.
+	 */
+	k_sched_lock();
+
+	/* Core 7.0 Vol 3 Part C 10.6.2: not with a bonded peer, and SMP has to be out of use on the
+	 * connection from here on.
+	 */
+	if (conn->state != BT_CONN_CONNECTED) {
+		err = -ENOTCONN;
+	} else if (bt_conn_le_non_paired(conn)) {
+		/* Nothing to do */
+	} else if (conn->encrypt != 0U || conn->le.keys != NULL ||
+		   conn->required_sec_level > conn->sec_level ||
+		   bt_le_bond_exists(conn->id, &conn->le.dst)) {
+		err = -EPERM;
+	} else {
+		atomic_set_bit(conn->flags, BT_CONN_LE_NON_PAIRED);
+	}
+
+	k_sched_unlock();
+
+	return err;
+}
+
+#if defined(CONFIG_BT_PERIPHERAL)
+bool bt_conn_le_tak_take(struct bt_conn *conn, uint8_t ltk[BT_CONN_LE_TAK_SIZE])
+{
+	k_spinlock_key_t key = k_spin_lock(&tak_lock);
+	bool is_present = atomic_test_and_clear_bit(conn->flags, BT_CONN_LE_TAK_PRESENT);
+
+	if (is_present) {
+		(void)memcpy(ltk, conn->le.tak, sizeof(conn->le.tak));
+		(void)memset(conn->le.tak, 0, sizeof(conn->le.tak));
+
+		/* No further key until the Encryption Change event (encrypt_change()), which
+		 * a request that needs encryption may wait for, see bt_conn_set_security().
+		 */
+		atomic_set_bit(conn->flags, BT_CONN_LE_TAK_ENC_CLAIMED);
+		atomic_set_bit(conn->flags, BT_CONN_LE_TAK_ENC_PENDING);
+	}
+
+	k_spin_unlock(&tak_lock, key);
+
+	return is_present;
+}
+
+int bt_conn_le_tak_store(struct bt_conn *conn, const uint8_t tak[BT_CONN_LE_TAK_SIZE])
+{
+	k_spinlock_key_t key = k_spin_lock(&tak_lock);
+	int err = 0;
+
+	/* Checked under the lock: tak_discard() runs after the state has changed, and
+	 * bt_conn_le_tak_take() sets the flag under it. encrypt_change() records the
+	 * encryption before it clears the flag, hence the order of the last two.
+	 */
+	if (conn->state != BT_CONN_CONNECTED) {
+		err = -ENOTCONN;
+	} else if (atomic_test_bit(conn->flags, BT_CONN_LE_TAK_ENC_CLAIMED)) {
+		err = -EBUSY;
+	} else if (conn->encrypt != 0U) {
+		err = -EALREADY;
+	} else {
+		(void)memcpy(conn->le.tak, tak, sizeof(conn->le.tak));
+		atomic_set_bit(conn->flags, BT_CONN_LE_TAK_PRESENT);
+	}
+
+	k_spin_unlock(&tak_lock, key);
+
+	return err;
+}
+#endif /* CONFIG_BT_PERIPHERAL */
+
+static int tak_start_encryption(struct bt_conn *conn, const uint8_t tak[BT_CONN_LE_TAK_SIZE])
+{
+	uint8_t rand_value[8] = { 0 };
+	uint8_t ediv[2] = { 0 };
+	k_spinlock_key_t key;
+	int err;
+
+	if (atomic_test_and_set_bit(conn->flags, BT_CONN_LE_TAK_ENC_CLAIMED)) {
+		return -EBUSY;
+	}
+
+	/* encrypt_change() records the encryption before it clears the flag, so a link that
+	 * an earlier key encrypted in the meantime shows here.
+	 */
+	if (conn->encrypt != 0U) {
+		err = -EALREADY;
+	} else {
+		err = bt_conn_le_start_encryption(conn, rand_value, ediv, tak, BT_CONN_LE_TAK_SIZE);
+	}
+
+	if (err != 0) {
+		atomic_clear_bit(conn->flags, BT_CONN_LE_TAK_ENC_CLAIMED);
+
+		return err;
+	}
+
+	/* From here on a request that needs encryption may wait for this one, see
+	 * bt_conn_set_security(): the Controller has taken the command, so an Encryption Change
+	 * event will end the wait. Unless encrypt_change() has seen it already.
+	 */
+	key = k_spin_lock(&tak_lock);
+
+	if (atomic_test_bit(conn->flags, BT_CONN_LE_TAK_ENC_CLAIMED)) {
+		atomic_set_bit(conn->flags, BT_CONN_LE_TAK_ENC_PENDING);
+	}
+
+	k_spin_unlock(&tak_lock, key);
+
+	return 0;
+}
+
+int bt_conn_le_tak_set(struct bt_conn *conn, const uint8_t tak[BT_CONN_LE_TAK_SIZE])
+{
+	/* All zeros is a buffer that no key derivation wrote to, and the key of opportunistic
+	 * encryption (Core 7.0 Vol 6 Part B 5.1.3.1.3).
+	 */
+	static const uint8_t zero_tak[BT_CONN_LE_TAK_SIZE];
+
+	if (!bt_conn_is_le(conn) || util_memeq(tak, zero_tak, sizeof(zero_tak))) {
+		return -EINVAL;
+	}
+
+	if (conn->state != BT_CONN_CONNECTED) {
+		return -ENOTCONN;
+	}
+
+	if (!bt_conn_le_non_paired(conn)) {
+		return -EPERM;
+	}
+
+	if (conn->encrypt != 0U) {
+		return -EALREADY;
+	}
+
+	if (!BT_FEAT_LE_ENCR(bt_dev.le.features)) {
+		return -ENOTSUP;
+	}
+
+	if (IS_ENABLED(CONFIG_BT_PERIPHERAL) && conn->role == BT_HCI_ROLE_PERIPHERAL) {
+		return bt_conn_le_tak_store(conn, tak);
+	}
+
+	return tak_start_encryption(conn, tak);
+}
+#endif /* CONFIG_BT_TAK */
+
+#if defined(CONFIG_BT_LE_ENCRYPTION) || defined(CONFIG_BT_CLASSIC)
 uint8_t bt_conn_enc_key_size(const struct bt_conn *conn)
 {
 	if (!bt_conn_is_le(conn) && !bt_conn_is_br(conn)) {
@@ -2863,12 +3663,20 @@ uint8_t bt_conn_enc_key_size(const struct bt_conn *conn)
 
 #if defined(CONFIG_BT_CLASSIC)
 	if (bt_conn_is_br(conn)) {
-		return conn->br.link_key ? conn->br.link_key->enc_key_size : 0;
+		const struct bt_keys_link_key *link_key = conn->br.link_key;
+
+		return link_key != NULL ? link_key->enc_key_size : 0U;
 	}
 #endif /* CONFIG_BT_CLASSIC */
 
+	if (bt_conn_le_tak_encrypted(conn)) {
+		return BT_CONN_LE_TAK_SIZE;
+	}
+
 	if (IS_ENABLED(CONFIG_BT_SMP)) {
-		return conn->le.keys ? conn->le.keys->enc_size : 0;
+		const struct bt_keys *keys = conn->le.keys;
+
+		return keys != NULL ? keys->enc_size : 0U;
 	}
 
 	return 0;
@@ -2955,6 +3763,24 @@ int bt_conn_set_security(struct bt_conn *conn, bt_security_t sec)
 	force_pair = sec & BT_SECURITY_FORCE_PAIR;
 	sec &= ~BT_SECURITY_FORCE_PAIR;
 
+	/* Core 7.0 Vol 3 Part C 10.3.4: no pairing, and bt_conn_le_tak_set() puts a TAK to use as
+	 * soon as it gets one, so there is nothing to start. A request for encryption waits
+	 * for one that is in progress, as it does for a pairing.
+	 */
+	if (bt_conn_le_non_paired(conn)) {
+		/* Read before the level: encrypt_change() raises the level first and ends
+		 * the pending state second.
+		 */
+		bool is_pending = atomic_test_bit(conn->flags, BT_CONN_LE_TAK_ENC_PENDING);
+
+		if (!force_pair &&
+		    ((is_pending && sec <= BT_SECURITY_L2) || conn->sec_level >= sec)) {
+			return 0;
+		}
+
+		return -EPERM;
+	}
+
 	if (IS_ENABLED(CONFIG_BT_SMP_SC_ONLY)) {
 		sec = BT_SECURITY_L4;
 	}
@@ -3002,7 +3828,7 @@ bt_security_t bt_conn_get_security(const struct bt_conn *conn)
 {
 	return BT_SECURITY_L1;
 }
-#endif /* CONFIG_BT_SMP */
+#endif /* CONFIG_BT_LE_ENCRYPTION || CONFIG_BT_CLASSIC */
 
 #if defined(CONFIG_BT_CONN_DYNAMIC_CALLBACKS)
 
@@ -3035,22 +3861,24 @@ int bt_conn_cb_unregister(struct bt_conn_cb *cb)
 bool bt_conn_exists_le(uint8_t id, const bt_addr_le_t *peer)
 {
 	struct bt_conn *conn = bt_conn_lookup_addr_le(id, peer);
+	bool exists;
 
-	if (conn) {
-		/* Connection object already exists.
-		 * If the connection state is not "disconnected",then the
-		 * connection was created but has not yet been disconnected.
-		 * If the connection state is "disconnected" then the connection
-		 * still has valid references. The last reference of the stack
-		 * is released after the disconnected callback.
-		 */
-		LOG_WRN("Found valid connection (%p) with address %s in %s state ", conn,
-			bt_addr_le_str(peer), state2str(conn->state));
-		bt_conn_unref(conn);
-		return true;
+	if (conn == NULL) {
+		return false;
 	}
 
-	return false;
+	/* An object in the "disconnected" state only has references left, from the application
+	 * or from the stack until after the disconnected callback. A new connection gets its own.
+	 */
+	exists = conn->state != BT_CONN_DISCONNECTED;
+	if (exists) {
+		LOG_WRN("Found valid connection (%p) with address %s in %s state ", conn,
+			bt_addr_le_str(peer), state2str(conn->state));
+	}
+
+	bt_conn_unref(conn);
+
+	return exists;
 }
 
 struct bt_conn *bt_conn_add_le(uint8_t id, const bt_addr_le_t *peer)
@@ -3063,10 +3891,10 @@ struct bt_conn *bt_conn_add_le(uint8_t id, const bt_addr_le_t *peer)
 
 	conn->id = id;
 	bt_addr_le_copy(&conn->le.dst, peer);
-#if defined(CONFIG_BT_SMP)
+#if defined(CONFIG_BT_LE_ENCRYPTION)
 	conn->sec_level = BT_SECURITY_L1;
 	conn->required_sec_level = BT_SECURITY_L1;
-#endif /* CONFIG_BT_SMP */
+#endif /* CONFIG_BT_LE_ENCRYPTION */
 	conn->type = BT_CONN_TYPE_LE;
 	conn->tx_data_pull = l2cap_data_pull;
 	conn->get_and_clear_cb = acl_get_and_clear_cb;
@@ -3099,6 +3927,7 @@ bool bt_conn_is_peer_addr_le(const struct bt_conn *conn, uint8_t id,
 
 struct bt_conn *bt_conn_lookup_addr_le(uint8_t id, const bt_addr_le_t *peer)
 {
+	struct bt_conn *found = NULL;
 	int i;
 
 	for (i = 0; i < ARRAY_SIZE(acl_conns); i++) {
@@ -3118,10 +3947,24 @@ struct bt_conn *bt_conn_lookup_addr_le(uint8_t id, const bt_addr_le_t *peer)
 			continue;
 		}
 
-		return conn;
+		if (conn->state == BT_CONN_CONNECTED) {
+			bt_conn_drop(&found);
+			return conn;
+		}
+
+		/* The application can keep the object of a connection that is gone, and the peer
+		 * can connect during an outgoing attempt, so several objects can match.
+		 */
+		if (found == NULL ||
+		    (found->state == BT_CONN_DISCONNECTED && conn->state != BT_CONN_DISCONNECTED)) {
+			bt_conn_drop(&found);
+			found = bt_conn_take(&conn);
+		} else {
+			bt_conn_unref(conn);
+		}
 	}
 
-	return NULL;
+	return found;
 }
 
 struct bt_conn *bt_conn_lookup_state_le(uint8_t id, const bt_addr_le_t *peer,
@@ -3177,11 +4020,7 @@ struct bt_conn_tmp_str bt_conn_dst_tmp_str(const struct bt_conn *conn)
 		(void)bt_addr_to_str(&conn->br.dst, val.str, sizeof(val.str));
 		break;
 	case BT_CONN_TYPE_SCO:
-		if (conn->sco.acl != NULL) {
-			(void)bt_addr_to_str(&conn->sco.acl->br.dst, val.str, sizeof(val.str));
-		} else {
-			val.str[0] = '\0';
-		}
+		(void)bt_addr_to_str(&conn->sco.dst, val.str, sizeof(val.str));
 		break;
 #endif /* CONFIG_BT_CLASSIC */
 	case BT_CONN_TYPE_LE:
@@ -3189,10 +4028,11 @@ struct bt_conn_tmp_str bt_conn_dst_tmp_str(const struct bt_conn *conn)
 		break;
 #if defined(CONFIG_BT_ISO_UNICAST)
 	case BT_CONN_TYPE_ISO:
-		if (conn->iso.acl != NULL) {
-			(void)bt_addr_le_to_str(&conn->iso.acl->le.dst, val.str, sizeof(val.str));
-		} else {
+		/* No peer: a BIS, or a CIS that has not been connected */
+		if (bt_addr_le_eq(&conn->iso.dst, BT_ADDR_LE_ANY)) {
 			val.str[0] = '\0';
+		} else {
+			(void)bt_addr_le_to_str(&conn->iso.dst, val.str, sizeof(val.str));
 		}
 		break;
 #endif /* CONFIG_BT_ISO_UNICAST */
@@ -3233,15 +4073,18 @@ int bt_conn_get_info(const struct bt_conn *conn, struct bt_conn_info *info)
 	info->id = conn->id;
 	info->state = conn_internal_to_public_state(conn->state);
 	info->security.flags = 0;
+#if defined(CONFIG_BT_LE_ENCRYPTION_KEY_SCHEDULE)
+	info->security.mic_length = BT_SECURITY_MIC_LENGTH_32BIT;
+#endif
 	info->security.level = bt_conn_get_security(conn);
-#if defined(CONFIG_BT_SMP) || defined(CONFIG_BT_CLASSIC)
+#if defined(CONFIG_BT_LE_ENCRYPTION) || defined(CONFIG_BT_CLASSIC)
 	info->security.enc_key_size = bt_conn_enc_key_size(conn);
 #else
 	info->security.enc_key_size = 0;
-#endif /* CONFIG_BT_SMP || CONFIG_BT_CLASSIC */
+#endif /* CONFIG_BT_LE_ENCRYPTION || CONFIG_BT_CLASSIC */
 
 	switch (conn->type) {
-	case BT_CONN_TYPE_LE:
+	case BT_CONN_TYPE_LE: {
 		info->le.dst = &conn->le.dst;
 		info->le.src = &bt_dev.id_addr[conn->id];
 		if (conn->role == BT_HCI_ROLE_CENTRAL) {
@@ -3252,9 +4095,6 @@ int bt_conn_get_info(const struct bt_conn *conn, struct bt_conn_info *info)
 			info->le.remote = &conn->le.init_addr;
 		}
 		info->le.interval_us = conn->le.interval_us;
-#if !defined(CONFIG_BT_SHORTER_CONNECTION_INTERVALS)
-		info->le._interval = conn->le.interval_us / BT_HCI_LE_INTERVAL_UNIT_US;
-#endif
 		info->le.latency = conn->le.latency;
 		info->le.timeout = conn->le.timeout;
 #if defined(CONFIG_BT_USER_PHY_UPDATE)
@@ -3266,13 +4106,38 @@ int bt_conn_get_info(const struct bt_conn *conn, struct bt_conn_info *info)
 #if defined(CONFIG_BT_SUBRATING)
 		info->le.subrate = &conn->le.subrate;
 #endif
-		if (conn->le.keys && (conn->le.keys->flags & BT_KEYS_SC)) {
-			info->security.flags |= BT_SECURITY_FLAG_SC;
+		const struct bt_keys *keys = conn->le.keys;
+
+		if (keys != NULL) {
+			if ((keys->flags & BT_KEYS_SC) != 0U) {
+				info->security.flags |= BT_SECURITY_FLAG_SC;
+			}
+			if ((keys->flags & BT_KEYS_OOB) != 0U) {
+				info->security.flags |= BT_SECURITY_FLAG_OOB;
+			}
 		}
-		if (conn->le.keys && (conn->le.keys->flags & BT_KEYS_OOB)) {
-			info->security.flags |= BT_SECURITY_FLAG_OOB;
+		if (bt_conn_le_tak_encrypted(conn)) {
+			info->security.flags |= BT_SECURITY_FLAG_TAK;
 		}
+#if defined(CONFIG_BT_LE_ENCRYPTION_KEY_SCHEDULE)
+		if (conn->encrypt != 0U) {
+			switch (conn->le.mic_length) {
+			case BT_HCI_ENC_MIC_LENGTH_64BIT:
+				info->security.mic_length = BT_SECURITY_MIC_LENGTH_64BIT;
+				break;
+			case BT_HCI_ENC_MIC_LENGTH_128BIT:
+				info->security.mic_length = BT_SECURITY_MIC_LENGTH_128BIT;
+				break;
+			default:
+				/* 32-bit. A link with a reserved MIC length is not encrypted
+				 * for the Host, see update_sec_level().
+				 */
+				break;
+			}
+		}
+#endif /* CONFIG_BT_LE_ENCRYPTION_KEY_SCHEDULE */
 		return 0;
+	}
 #if defined(CONFIG_BT_CLASSIC)
 	case BT_CONN_TYPE_BR:
 		info->br.dst = &conn->br.dst;
@@ -3280,6 +4145,8 @@ int bt_conn_get_info(const struct bt_conn *conn, struct bt_conn_info *info)
 	case BT_CONN_TYPE_SCO:
 		info->sco.air_mode = conn->sco.air_mode;
 		info->sco.link_type = conn->sco.link_type;
+		info->sco.mtu = bt_dev.br.sco_mtu;
+		info->sco.interval = conn->sco.interval;
 		return 0;
 #endif
 #if defined(CONFIG_BT_ISO)
@@ -3287,9 +4154,9 @@ int bt_conn_get_info(const struct bt_conn *conn, struct bt_conn_info *info)
 #if defined(CONFIG_BT_ISO_UNICAST)
 		if ((conn->iso.info.type == BT_ISO_CHAN_TYPE_CENTRAL ||
 		     conn->iso.info.type == BT_ISO_CHAN_TYPE_PERIPHERAL) &&
-		    conn->iso.acl != NULL) {
-			info->le.dst = &conn->iso.acl->le.dst;
-			info->le.src = &bt_dev.id_addr[conn->iso.acl->id];
+		    !bt_addr_le_eq(&conn->iso.dst, BT_ADDR_LE_ANY)) {
+			info->le.dst = &conn->iso.dst;
+			info->le.src = &bt_dev.id_addr[conn->id];
 		} else {
 			info->le.src = BT_ADDR_LE_NONE;
 			info->le.dst = BT_ADDR_LE_NONE;
@@ -3375,7 +4242,7 @@ static int bt_conn_get_tx_power_level(struct bt_conn *conn, uint8_t type,
 	cp->type = type;
 	cp->handle = sys_cpu_to_le16(conn->handle);
 
-	err = bt_hci_cmd_send_sync(BT_HCI_OP_READ_TX_POWER_LEVEL, buf, &rsp);
+	err = bt_hci_cmd_send_sync(BT_HCI_OP_READ_TX_POWER_LEVEL, net_buf_take_plain(&buf), &rsp);
 	if (err) {
 		return err;
 	}
@@ -3431,7 +4298,8 @@ int bt_conn_le_enhanced_get_tx_power_level(struct bt_conn *conn,
 	cp->handle = sys_cpu_to_le16(conn->handle);
 	cp->phy = tx_power->phy;
 
-	err = bt_hci_cmd_send_sync(BT_HCI_OP_LE_ENH_READ_TX_POWER_LEVEL, buf, &rsp);
+	err = bt_hci_cmd_send_sync(BT_HCI_OP_LE_ENH_READ_TX_POWER_LEVEL, net_buf_take_plain(&buf),
+				   &rsp);
 	if (err) {
 		return err;
 	}
@@ -3469,7 +4337,8 @@ int bt_conn_le_get_remote_tx_power_level(struct bt_conn *conn,
 	cp->handle = sys_cpu_to_le16(conn->handle);
 	cp->phy = phy;
 
-	return bt_hci_cmd_send_sync(BT_HCI_OP_LE_READ_REMOTE_TX_POWER_LEVEL, buf, NULL);
+	return bt_hci_cmd_send_sync(BT_HCI_OP_LE_READ_REMOTE_TX_POWER_LEVEL,
+				    net_buf_take_plain(&buf), NULL);
 }
 
 int bt_conn_le_set_tx_power_report_enable(struct bt_conn *conn,
@@ -3496,7 +4365,8 @@ int bt_conn_le_set_tx_power_report_enable(struct bt_conn *conn,
 	cp->remote_enable = remote_enable ? BT_HCI_LE_TX_POWER_REPORT_ENABLE :
 		BT_HCI_LE_TX_POWER_REPORT_DISABLE;
 
-	return bt_hci_cmd_send_sync(BT_HCI_OP_LE_SET_TX_POWER_REPORT_ENABLE, buf, NULL);
+	return bt_hci_cmd_send_sync(BT_HCI_OP_LE_SET_TX_POWER_REPORT_ENABLE,
+				    net_buf_take_plain(&buf), NULL);
 }
 #endif /* CONFIG_BT_TRANSMIT_POWER_CONTROL */
 
@@ -3571,7 +4441,8 @@ int bt_conn_le_set_path_loss_mon_param(struct bt_conn *conn,
 	cp->low_hysteresis = params->low_hysteresis;
 	cp->min_time_spent = sys_cpu_to_le16(params->min_time_spent);
 
-	return bt_hci_cmd_send_sync(BT_HCI_OP_LE_SET_PATH_LOSS_REPORTING_PARAMETERS, buf, NULL);
+	return bt_hci_cmd_send_sync(BT_HCI_OP_LE_SET_PATH_LOSS_REPORTING_PARAMETERS,
+				    net_buf_take_plain(&buf), NULL);
 }
 
 int bt_conn_le_set_path_loss_mon_enable(struct bt_conn *conn, bool reporting_enable)
@@ -3594,7 +4465,8 @@ int bt_conn_le_set_path_loss_mon_enable(struct bt_conn *conn, bool reporting_ena
 	cp->enable = reporting_enable ? BT_HCI_LE_PATH_LOSS_REPORTING_ENABLE :
 			BT_HCI_LE_PATH_LOSS_REPORTING_DISABLE;
 
-	return bt_hci_cmd_send_sync(BT_HCI_OP_LE_SET_PATH_LOSS_REPORTING_ENABLE, buf, NULL);
+	return bt_hci_cmd_send_sync(BT_HCI_OP_LE_SET_PATH_LOSS_REPORTING_ENABLE,
+				    net_buf_take_plain(&buf), NULL);
 }
 #endif /* CONFIG_BT_PATH_LOSS_MONITORING */
 
@@ -3687,7 +4559,8 @@ int bt_conn_le_subrate_set_defaults(const struct bt_conn_le_subrate_param *param
 	cp->continuation_number = sys_cpu_to_le16(params->continuation_number);
 	cp->supervision_timeout = sys_cpu_to_le16(params->supervision_timeout);
 
-	return bt_hci_cmd_send_sync(BT_HCI_OP_LE_SET_DEFAULT_SUBRATE, buf, NULL);
+	return bt_hci_cmd_send_sync(BT_HCI_OP_LE_SET_DEFAULT_SUBRATE, net_buf_take_plain(&buf),
+				    NULL);
 }
 
 int bt_conn_le_subrate_request(struct bt_conn *conn,
@@ -3718,7 +4591,7 @@ int bt_conn_le_subrate_request(struct bt_conn *conn,
 	cp->continuation_number = sys_cpu_to_le16(params->continuation_number);
 	cp->supervision_timeout = sys_cpu_to_le16(params->supervision_timeout);
 
-	return bt_hci_cmd_send_sync(BT_HCI_OP_LE_SUBRATE_REQUEST, buf, NULL);
+	return bt_hci_cmd_send_sync(BT_HCI_OP_LE_SUBRATE_REQUEST, net_buf_take_plain(&buf), NULL);
 }
 #endif /* CONFIG_BT_SUBRATING */
 
@@ -3858,7 +4731,8 @@ int bt_conn_le_conn_rate_set_defaults(const struct bt_conn_le_conn_rate_param *p
 	cp->min_ce_len = sys_cpu_to_le16(params->min_ce_len_125us);
 	cp->max_ce_len = sys_cpu_to_le16(params->max_ce_len_125us);
 
-	return bt_hci_cmd_send_sync(BT_HCI_OP_LE_SET_DEFAULT_RATE_PARAMETERS, buf, NULL);
+	return bt_hci_cmd_send_sync(BT_HCI_OP_LE_SET_DEFAULT_RATE_PARAMETERS,
+				    net_buf_take_plain(&buf), NULL);
 }
 #endif /* CONFIG_BT_CENTRAL */
 
@@ -3894,7 +4768,8 @@ int bt_conn_le_conn_rate_request(struct bt_conn *conn,
 	cp->min_ce_len = sys_cpu_to_le16(params->min_ce_len_125us);
 	cp->max_ce_len = sys_cpu_to_le16(params->max_ce_len_125us);
 
-	return bt_hci_cmd_send_sync(BT_HCI_OP_LE_CONNECTION_RATE_REQUEST, buf, NULL);
+	return bt_hci_cmd_send_sync(BT_HCI_OP_LE_CONNECTION_RATE_REQUEST, net_buf_take_plain(&buf),
+				    NULL);
 }
 #endif /* CONFIG_BT_SHORTER_CONNECTION_INTERVALS */
 
@@ -3939,7 +4814,8 @@ int bt_conn_le_read_all_remote_features(struct bt_conn *conn, uint8_t pages_requ
 	cp->handle = sys_cpu_to_le16(conn->handle);
 	cp->pages_requested = pages_requested;
 
-	return bt_hci_cmd_send_sync(BT_HCI_OP_LE_READ_ALL_REMOTE_FEATURES, buf, NULL);
+	return bt_hci_cmd_send_sync(BT_HCI_OP_LE_READ_ALL_REMOTE_FEATURES, net_buf_take_plain(&buf),
+				    NULL);
 }
 #endif /* CONFIG_BT_LE_EXTENDED_FEAT_SET */
 
@@ -4011,7 +4887,8 @@ int bt_conn_le_frame_space_update(struct bt_conn *conn,
 	cp->spacing_types = sys_cpu_to_le16(param->spacing_types);
 	cp->phys = param->phys;
 
-	return bt_hci_cmd_send_sync(BT_HCI_OP_LE_FRAME_SPACE_UPDATE, buf, NULL);
+	return bt_hci_cmd_send_sync(BT_HCI_OP_LE_FRAME_SPACE_UPDATE, net_buf_take_plain(&buf),
+				    NULL);
 }
 #endif /* CONFIG_BT_FRAME_SPACE_UPDATE */
 
@@ -4191,6 +5068,17 @@ int bt_conn_le_phy_update(struct bt_conn *conn,
 		return -EINVAL;
 	}
 
+	/* The Host can only request the GFSK PHYs (LE 1M, LE 2M and LE Coded) for now. The LE
+	 * Coded coding scheme is selected through param->options, so BT_GAP_LE_PHY_CODED_S2,
+	 * BT_GAP_LE_PHY_CODED_S8 and BT_GAP_LE_PHY_HDT are rejected rather than sent on.
+	 */
+	if (((param->pref_tx_phy | param->pref_rx_phy) &
+	     ~(BT_GAP_LE_PHY_1M | BT_GAP_LE_PHY_2M | BT_GAP_LE_PHY_CODED)) != 0U) {
+		LOG_DBG("Unsupported PHY preference (TX 0x%02x, RX 0x%02x)", param->pref_tx_phy,
+			param->pref_rx_phy);
+		return -EINVAL;
+	}
+
 	if ((param->options & BT_CONN_LE_PHY_OPT_CODED_S2) &&
 	    (param->options & BT_CONN_LE_PHY_OPT_CODED_S8)) {
 		phy_opts = BT_HCI_LE_PHY_CODED_ANY;
@@ -4218,6 +5106,16 @@ int bt_conn_le_phy_update(struct bt_conn *conn,
 int bt_conn_le_set_default_phy(uint8_t pref_tx_phy, uint8_t pref_rx_phy)
 {
 	uint8_t all_phys = 0U;
+
+	/* The Host can only request the GFSK PHYs (LE 1M, LE 2M and LE Coded) for now, so
+	 * BT_GAP_LE_PHY_CODED_S2, BT_GAP_LE_PHY_CODED_S8 and BT_GAP_LE_PHY_HDT are rejected.
+	 */
+	if (((pref_tx_phy | pref_rx_phy) &
+	     ~(BT_GAP_LE_PHY_1M | BT_GAP_LE_PHY_2M | BT_GAP_LE_PHY_CODED)) != 0U) {
+		LOG_DBG("Unsupported PHY preference (TX 0x%02x, RX 0x%02x)", pref_tx_phy,
+			pref_rx_phy);
+		return -EINVAL;
+	}
 
 	if (pref_tx_phy == BT_GAP_LE_PHY_NONE) {
 		all_phys |= BT_HCI_LE_PHY_TX_ANY;
@@ -4261,7 +5159,32 @@ static void create_param_setup(const struct bt_conn_le_create_param *param)
 		bt_dev.create_param.window;
 }
 
+#define CONN_LE_OPT_DECISION_ALL                                                                   \
+	(BT_CONN_LE_OPT_DECISIONS | BT_CONN_LE_OPT_DECISIONS_ONLY |                                \
+	 BT_CONN_LE_OPT_DECISIONS_LIST_ONLY)
+
 #if defined(CONFIG_BT_FILTER_ACCEPT_LIST)
+static int create_auto_decision_check(const struct bt_conn_le_create_param *create_param)
+{
+	const uint32_t decisions = create_param->options & CONN_LE_OPT_DECISION_ALL;
+
+	if (decisions == 0) {
+		return 0;
+	}
+
+	/* Each option selects a different initiator filter policy */
+	if (!IS_ENABLED(CONFIG_BT_DECISION_BASED_ADV_FILTERING) || !IS_POWER_OF_TWO(decisions)) {
+		return -EINVAL;
+	}
+
+	/* Only the extended create connection command has the decision filter policies */
+	if (!BT_DEV_FEAT_LE_EXT_ADV(bt_dev.le.features) || !bt_le_decision_supported()) {
+		return -ENOTSUP;
+	}
+
+	return 0;
+}
+
 int bt_conn_le_create_auto(const struct bt_conn_le_create_param *create_param,
 			   const struct bt_le_conn_param *param)
 {
@@ -4272,8 +5195,17 @@ int bt_conn_le_create_auto(const struct bt_conn_le_create_param *create_param,
 		return -EAGAIN;
 	}
 
+	if (!bt_dev_le_supported()) {
+		return -ENOTSUP;
+	}
+
 	if (!bt_le_conn_params_valid(param)) {
 		return -EINVAL;
+	}
+
+	err = create_auto_decision_check(create_param);
+	if (err) {
+		return err;
 	}
 
 	conn = bt_conn_lookup_state_le(BT_ID_DEFAULT, BT_ADDR_LE_NONE,
@@ -4346,6 +5278,7 @@ int bt_conn_create_auto_stop(void)
 	}
 
 	if (!atomic_test_bit(bt_dev.flags, BT_DEV_INITIATING)) {
+		bt_conn_unref(conn);
 		return -EINVAL;
 	}
 
@@ -4369,6 +5302,11 @@ static int conn_le_create_common_checks(const bt_addr_le_t *peer,
 	if (!atomic_test_bit(bt_dev.flags, BT_DEV_READY)) {
 		LOG_DBG("Conn check failed: BT dev not ready.");
 		return -EAGAIN;
+	}
+
+	if (!bt_dev_le_supported()) {
+		LOG_DBG("Conn check failed: Controller without LE.");
+		return -ENOTSUP;
 	}
 
 	if (!bt_le_conn_params_valid(conn_param)) {
@@ -4448,6 +5386,13 @@ int bt_conn_le_create(const bt_addr_le_t *peer, const struct bt_conn_le_create_p
 	err = conn_le_create_common_checks(peer, conn_param);
 	if (err) {
 		return err;
+	}
+
+	/* bt_conn_le_create uses a filter policy that ignores decision PDUs.
+	 * bt_conn_le_create_auto variant must be used.
+	 */
+	if ((create_param->options & CONN_LE_OPT_DECISION_ALL) != 0U) {
+		return -EINVAL;
 	}
 
 	conn = conn_le_create_helper(peer, conn_param);
@@ -4553,6 +5498,12 @@ int bt_conn_le_create_synced(const struct bt_le_ext_adv *adv,
 		return -ENOMEM;
 	}
 
+	if (bt_addr_le_is_resolved(synced_param->peer)) {
+		bt_addr_le_copy_resolved(&conn->le.resp_addr, synced_param->peer);
+	} else {
+		bt_addr_le_copy(&conn->le.resp_addr, synced_param->peer);
+	}
+
 	/* The connection creation timeout is not really useful for PAwR.
 	 * The controller will give a result for the connection attempt
 	 * within a periodic interval. We do not know the periodic interval
@@ -4594,7 +5545,7 @@ int bt_conn_le_conn_update(struct bt_conn *conn,
 	conn_update->conn_latency = sys_cpu_to_le16(param->latency);
 	conn_update->supervision_timeout = sys_cpu_to_le16(param->timeout);
 
-	return bt_hci_cmd_send_sync(BT_HCI_OP_LE_CONN_UPDATE, buf, NULL);
+	return bt_hci_cmd_send_sync(BT_HCI_OP_LE_CONN_UPDATE, net_buf_take_plain(&buf), NULL);
 }
 
 #if defined(CONFIG_BT_SMP) || defined(CONFIG_BT_CLASSIC)
@@ -4603,6 +5554,10 @@ int bt_conn_auth_cb_register(const struct bt_conn_auth_cb *cb)
 	if (!cb) {
 		bt_auth = NULL;
 		return 0;
+	}
+
+	if (bt_auth == cb) {
+		return -EEXIST;
 	}
 
 	if (bt_auth) {
@@ -4968,7 +5923,7 @@ int bt_conn_br_enter_sniff_mode(struct bt_conn *conn, uint16_t min_interval, uin
 	cp->attempt = sys_cpu_to_le16(attempt);
 	cp->timeout = sys_cpu_to_le16(timeout);
 
-	return bt_hci_cmd_send_sync(BT_HCI_OP_SNIFF_MODE, buf, NULL);
+	return bt_hci_cmd_send_sync(BT_HCI_OP_SNIFF_MODE, net_buf_take_plain(&buf), NULL);
 }
 
 int bt_conn_br_exit_sniff_mode(struct bt_conn *conn)
@@ -4996,7 +5951,7 @@ int bt_conn_br_exit_sniff_mode(struct bt_conn *conn)
 	cp = net_buf_add(buf, sizeof(*cp));
 	cp->handle = sys_cpu_to_le16(conn->handle);
 
-	return bt_hci_cmd_send_sync(BT_HCI_OP_EXIT_SNIFF_MODE, buf, NULL);
+	return bt_hci_cmd_send_sync(BT_HCI_OP_EXIT_SNIFF_MODE, net_buf_take_plain(&buf), NULL);
 }
 
 int bt_conn_br_set_sniff_subrating(struct bt_conn *conn, uint16_t max_latency,
@@ -5031,7 +5986,7 @@ int bt_conn_br_set_sniff_subrating(struct bt_conn *conn, uint16_t max_latency,
 	cp->min_remote_timeout = sys_cpu_to_le16(min_remote_timeout);
 	cp->min_local_timeout = sys_cpu_to_le16(min_local_timeout);
 
-	return bt_hci_cmd_send_sync(BT_HCI_OP_SNIFF_SUBRATING, buf, NULL);
+	return bt_hci_cmd_send_sync(BT_HCI_OP_SNIFF_SUBRATING, net_buf_take_plain(&buf), NULL);
 }
 
 void bt_conn_notify_mode_changed(struct bt_conn *conn, uint8_t mode, uint16_t interval)

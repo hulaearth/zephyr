@@ -4,7 +4,10 @@ type: mcu
 arch: riscv
 toolchain:
   - zephyr
+  - andes
+  - andes-clang
   - cross-compile
+ram: 64
 testing:
   ignore_tags:
     - bluetooth

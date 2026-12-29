@@ -393,9 +393,9 @@ static void dma_dw_axi_isr(const struct device *dev)
 				reg_base + DMA_DW_AXI_CH_INTCLEARREG(channel));
 
 		if (chan_data->dma_xfer_callback) {
+			atomic_set(&chan_data->ch_state, dma_dw_axi_get_ch_status(dev, channel));
 			chan_data->dma_xfer_callback(dev, chan_data->priv_data_xfer,
 						channel, ret_status);
-			atomic_set(&chan_data->ch_state, dma_dw_axi_get_ch_status(dev, channel));
 		}
 	}
 }
@@ -827,7 +827,7 @@ static int dma_dw_axi_stop(const struct device *dev, uint32_t channel)
 
 static int dma_dw_axi_resume(const struct device *dev, uint32_t channel)
 {
-	uint32_t reg;
+	uint64_t reg;
 	uintptr_t reg_base = DEVICE_MMIO_NAMED_GET(dev, dma_mmio);
 	const struct dma_dw_axi_dev_cfg *dw_dma_config = DEV_CFG(dev);
 	uint32_t ch_state;
@@ -878,12 +878,12 @@ static int dma_dw_axi_suspend(const struct device *dev, uint32_t channel)
 	/* suspend dma transfer */
 	sys_write64(CH_SUSP(channel), reg_base + DMA_DW_AXI_CHENREG);
 
-	ret = WAIT_FOR(dma_dw_axi_get_ch_status(dev, channel) &
+	ret = WAIT_FOR(dma_dw_axi_get_ch_status(dev, channel) ==
 			DMA_DW_AXI_CH_SUSPENDED, CONFIG_DMA_CHANNEL_STATUS_TIMEOUT,
 			k_busy_wait(10));
 	if (ret == 0) {
 		LOG_ERR("channel suspend failed");
-		return ret;
+		return -ETIMEDOUT;
 	}
 
 	return 0;
@@ -892,7 +892,7 @@ static int dma_dw_axi_suspend(const struct device *dev, uint32_t channel)
 static int dma_dw_axi_init(const struct device *dev)
 {
 	DEVICE_MMIO_NAMED_MAP(dev, dma_mmio, K_MEM_CACHE_NONE);
-	int i, ret;
+	int i;
 	struct dma_dw_axi_ch_data *chan_data;
 	const struct dma_dw_axi_dev_cfg *dw_dma_config = DEV_CFG(dev);
 	struct dma_dw_axi_dev_data *const dw_dev_data = DEV_DATA(dev);
@@ -900,6 +900,8 @@ static int dma_dw_axi_init(const struct device *dev)
 #if DMA_DW_AXI_RESET_SUPPORTED
 
 	if (dw_dma_config->reset.dev != NULL) {
+		int ret;
+
 	/* check if reset manager is in ready state */
 		if (!device_is_ready(dw_dma_config->reset.dev)) {
 			LOG_ERR("reset controller device not found");

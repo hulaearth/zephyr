@@ -18,6 +18,7 @@
 #include <zephyr/devicetree.h>
 #include <zephyr/linker/linker-defs.h>
 #include <zephyr/linker/linker-tool.h>
+#include <zephyr/linker/devicetree_regions.h>
 
 #define RAMABLE_REGION RAM :sram0_phdr
 #define ROMABLE_REGION RAM :sram0_phdr
@@ -82,6 +83,8 @@ MEMORY
    */
   IDT_LIST     : org = 0x3FFBE000, len = 0x2000
 #endif
+
+  LINKER_DT_REGIONS()
 }
 
 PHDRS
@@ -449,6 +452,9 @@ SECTIONS
     *(.rodata.*)
     *(.gnu.linkonce.r.*)
     *(.rodata1)
+#if defined(CONFIG_XTENSA_LIBC)
+    *(.clib.rodata)
+#endif
 
     . = ALIGN(4);
     #include <snippets-rodata.ld>
@@ -510,6 +516,10 @@ SECTIONS
     #include <snippets-rwdata.ld>
     . = ALIGN(4);
 
+#if defined(CONFIG_XTENSA_LIBC)
+    *(.clib.data)
+#endif
+
     MPU_SEGMENT_SIZE_ALIGN
 
     __data_end = ABSOLUTE(.);
@@ -543,6 +553,10 @@ SECTIONS
     *(.gnu.linkonce.b.*)
     *(COMMON)
     *(.sram.bss)
+#if defined(CONFIG_XTENSA_LIBC)
+    *(.clib.bss)
+    *(.clib.percpu.bss)
+#endif
     . = ALIGN (8);
     _bss_end = ABSOLUTE(.);
 
@@ -563,6 +577,9 @@ SECTIONS
   PROVIDE(_heap_end = ORIGIN(RAM) + LENGTH(RAM));
 
   PROVIDE(__stack = z_interrupt_stacks + CONFIG_ISR_STACK_SIZE);
+
+/* Sections generated from 'zephyr,memory-region' nodes */
+  LINKER_DT_SECTIONS()
 
 #include <zephyr/linker/debug-sections.ld>
 

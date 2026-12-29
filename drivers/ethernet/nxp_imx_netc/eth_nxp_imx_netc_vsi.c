@@ -39,6 +39,9 @@ static void netc_eth_vsi_thread(void *arg1, void *unused1, void *unused2);
 static void netc_eth_vsi_iface_init(struct net_if *iface)
 {
 	const struct device *dev = net_if_get_device(iface);
+
+	DEVICE_DT_INST_ASSUME_ANY(dev);
+
 	struct netc_eth_data *data = dev->data;
 	const struct netc_eth_config *cfg = dev->config;
 
@@ -73,6 +76,8 @@ static int netc_eth_vsi_set_config(const struct device *dev, struct net_if *ifac
 				   enum ethernet_config_type type,
 				   const struct ethernet_config *config)
 {
+	DEVICE_DT_INST_ASSUME_ANY(dev);
+
 	struct netc_eth_data *data = dev->data;
 
 	switch (type) {
@@ -105,6 +110,21 @@ static int netc_eth_vsi_si_bringup(const struct device *dev)
 	uint8_t ring;
 
 	config->bdr_init(&bdr_config, &rx_bdr_config, &tx_bdr_config);
+#ifdef CONFIG_PTP_CLOCK_NXP_NETC
+	if (netc_eth_get_ptp_clock(dev, data->iface) != NULL) {
+#ifdef NETC_VSI_USED_ONLY
+		int ret = 0;
+
+		/* PSI is ready. Need to initialize PTP clock now */
+		ret = ptp_clock_nxp_netc_init(netc_eth_get_ptp_clock(dev, data->iface));
+		if (ret != 0) {
+			LOG_ERR("Failed to initialize PTP clock");
+			return ret;
+		}
+#endif
+		bdr_config.rxBdrConfig[0].extendDescEn = true;
+	}
+#endif
 
 	/* Read the SI capabilities from the PF. */
 	NETC_EnetcGetCapability(handle->hw.base, &handle->capability);
@@ -264,6 +284,8 @@ static uint8_t netc_eth_vsi_vlan_hash_idx(uint16_t tag)
 static int netc_eth_vsi_vlan_setup(const struct device *dev, struct net_if *iface __unused,
 				   uint16_t tag, bool enable)
 {
+	DEVICE_DT_INST_ASSUME_ANY(dev);
+
 	struct netc_eth_data *data = dev->data;
 	uint8_t idx = netc_eth_vsi_vlan_hash_idx(tag);
 	int ret = 0;
@@ -316,6 +338,8 @@ static void netc_eth_vsi_program_mac(const struct device *dev)
 /* Handle link-status messages from the PSI and update the carrier state. */
 void netc_eth_vsi_msg_isr(const struct device *dev)
 {
+	DEVICE_DT_INST_ASSUME_ANY(dev);
+
 	struct netc_eth_data *data = dev->data;
 
 	if (data->iface == NULL) {
@@ -444,6 +468,9 @@ static void netc_eth_vsi_bring_up(const struct device *dev)
 static void netc_eth_vsi_thread(void *arg1, void *unused1, void *unused2)
 {
 	const struct device *dev = (const struct device *)arg1;
+
+	DEVICE_DT_INST_ASSUME_ANY(dev);
+
 	const struct netc_eth_config *config = dev->config;
 	struct netc_eth_data *data = dev->data;
 	bool up = true;
@@ -509,6 +536,8 @@ static void netc_eth_vsi_thread(void *arg1, void *unused1, void *unused2)
 /* Boot-time init: software handle setup only (no MMIO), then spawn the threads. */
 static int netc_eth_vsi_init(const struct device *dev)
 {
+	DEVICE_DT_INST_ASSUME_ANY(dev);
+
 	const struct netc_eth_config *config = dev->config;
 	struct netc_eth_data *data = dev->data;
 	ep_handle_t *handle = &data->handle;
@@ -550,6 +579,8 @@ static int netc_eth_vsi_init(const struct device *dev)
 
 static int netc_eth_vsi_tx(const struct device *dev, struct net_pkt *pkt)
 {
+	DEVICE_DT_INST_ASSUME_ANY(dev);
+
 	struct netc_eth_data *data = dev->data;
 	const struct netc_eth_config *config = dev->config;
 
@@ -584,6 +615,9 @@ static DEVICE_API(ethernet, netc_eth_vsi_api) = {
 	.set_config = netc_eth_vsi_set_config,
 #if defined(CONFIG_NET_VLAN)
 	.vlan_setup = netc_eth_vsi_vlan_setup,
+#endif
+#ifdef CONFIG_PTP_CLOCK_NXP_NETC
+	.get_ptp_clock = netc_eth_get_ptp_clock,
 #endif
 	.send = netc_eth_vsi_tx,
 };
@@ -668,6 +702,8 @@ static DEVICE_API(ethernet, netc_eth_vsi_api) = {
 			(.tx_intr_msg_data = NETC_TX_INTR_MSG_DATA_START + n,                      \
 			.rx_intr_msg_data = NETC_RX_INTR_MSG_DATA_START + n,                       \
 			.msg_intr_msg_data = NETC_MSG_INTR_MSG_DATA_START + n,))                   \
+		IF_ENABLED(CONFIG_PTP_CLOCK_NXP_NETC,                                          \
+			(.ptp_clock = DEVICE_DT_GET_OR_NULL(DT_INST_PHANDLE(n, ptp_clock)),))      \
 	};                                                                                         \
 	ETH_NET_DEVICE_DT_INST_DEFINE(n, netc_eth_vsi_init, NULL, &netc_eth_vsi##n##_data,         \
 				      &netc_eth_vsi##n##_config,                                   \

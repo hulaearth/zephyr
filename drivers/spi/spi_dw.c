@@ -62,8 +62,8 @@ static void completed(const struct device *dev, int error)
 	}
 
 out:
-	/* need to give time for FIFOs to drain before issuing more commands */
-	while (test_bit_sr_busy(dev)) {
+	/* BUSY is still clear right after the last write, so also wait for TFE */
+	while ((!spi_dw_is_peripheral(spi) && !test_bit_sr_tfe(dev)) || test_bit_sr_busy(dev)) {
 	}
 
 	/* Disabling interrupts */
@@ -151,7 +151,12 @@ static void pull_data(const struct device *dev)
 	const struct spi_dw_config *info = dev->config;
 	struct spi_dw_data *spi = dev->data;
 
-	while (read_rxflr(dev)) {
+	/*
+	 * Use SR.RFNE instead of RXFLR.  RXFLR is a CDC-crossed counter
+	 * that may read stale zero after RXFIS; RFNE is a single-bit
+	 * status flag that settles faster on any bus interface.
+	 */
+	while (test_bit_sr_rfne(dev) != 0) {
 		uint32_t data = read_dr(dev);
 
 		if (spi_context_rx_buf_on(&spi->ctx)) {
@@ -174,8 +179,11 @@ static void pull_data(const struct device *dev)
 
 	if (!spi->ctx.rx_len && spi->ctx.tx_len < info->fifo_depth) {
 		write_rxftlr(dev, spi->ctx.tx_len - 1);
-	} else if (read_rxftlr(dev) >= spi->ctx.rx_len) {
-		write_rxftlr(dev, spi->ctx.rx_len - 1);
+	} else {
+		if (spi->ctx.rx_len > 0 &&
+			read_rxftlr(dev) >= spi->ctx.rx_len) {
+			write_rxftlr(dev, spi->ctx.rx_len - 1);
+		}
 	}
 }
 
@@ -271,6 +279,11 @@ static int spi_dw_configure(const struct device *dev,
 
 	/* Determine how many bytes are required per-frame */
 	spi->dfs = SPI_WS_TO_DFS(SPI_WORD_SIZE_GET(config->operation));
+
+	/* As there is no 24-bit type, it's assumed uint32_t to be used as the buffer base type. */
+	if (spi->dfs == 3) {
+		spi->dfs = 4;
+	}
 
 	/* Frame format: Motorola (default) or TI SSP */
 	if (config->operation & SPI_FRAME_FORMAT_TI) {
@@ -504,19 +517,48 @@ static int transceive(const struct device *dev,
 	reg_data = !rx_bufs ?
 		DW_SPI_IMR_UNMASK & DW_SPI_IMR_MASK_RX :
 		DW_SPI_IMR_UNMASK;
-	write_imr(dev, reg_data);
 
 	if (!spi_dw_is_peripheral(spi)) {
+		bool rx_only = (tmod == DW_SPI_CTRLR0_TMOD_RX);
+
+		/* One dummy word starts the receive, each extra one restarts it */
+		if (rx_only) {
+			reg_data &= ~DW_SPI_IMR_TXEIM;
+		}
+
+		/*Controller enable the interrupt */
+		write_imr(dev, reg_data);
+
 		/* if cs is not defined as gpio, use hw cs */
 		if (spi_cs_is_gpio(config)) {
 			spi_context_cs_control(&spi->ctx, true);
 		} else {
 			write_ser(dev, BIT(config->peripheral));
 		}
-	}
 
-	LOG_DBG("Enabling controller");
-	set_bit_ssienr(dev);
+		LOG_DBG("Enabling controller");
+		set_bit_ssienr(dev);
+
+		if (rx_only) {
+			write_dr(dev, 0U);
+		}
+	} else {
+		/* Enable the peripheral , prefill the TX FIFO , and unmask
+		 * the interrupts under irq_lock() some IPs gate DR until then.
+		 */
+		unsigned int key = irq_lock();
+
+		LOG_DBG("Enabling peripheral");
+		set_bit_ssienr(dev);
+
+		if (tx_bufs != NULL && tx_bufs->buffers != NULL) {
+			push_data(dev);
+		}
+
+		write_imr(dev, reg_data);
+
+		irq_unlock(key);
+	}
 
 	ret = spi_context_wait_for_completion(&spi->ctx);
 
@@ -539,6 +581,8 @@ static int spi_dw_transceive(const struct device *dev,
 			     const struct spi_buf_set *tx_bufs,
 			     const struct spi_buf_set *rx_bufs)
 {
+	DEVICE_DT_INST_ASSUME_ANY(dev);
+
 	LOG_DBG("%p, %p, %p", dev, tx_bufs, rx_bufs);
 
 	return transceive(dev, config, tx_bufs, rx_bufs, false, NULL, NULL);
@@ -552,6 +596,8 @@ static int spi_dw_transceive_async(const struct device *dev,
 				   spi_callback_t cb,
 				   void *userdata)
 {
+	DEVICE_DT_INST_ASSUME_ANY(dev);
+
 	LOG_DBG("%p, %p, %p, %p, %p", dev, tx_bufs, rx_bufs, cb, userdata);
 
 	return transceive(dev, config, tx_bufs, rx_bufs, true, cb, userdata);
@@ -561,6 +607,8 @@ static int spi_dw_transceive_async(const struct device *dev,
 static int spi_dw_release(const struct device *dev,
 			  const struct spi_config *config)
 {
+	DEVICE_DT_INST_ASSUME_ANY(dev);
+
 	struct spi_dw_data *spi = dev->data;
 
 	if (!spi_context_configured(&spi->ctx, config)) {
@@ -574,6 +622,8 @@ static int spi_dw_release(const struct device *dev,
 
 void spi_dw_isr(const struct device *dev)
 {
+	DEVICE_DT_INST_ASSUME_ANY(dev);
+
 	uint32_t int_status;
 	int error;
 
@@ -581,6 +631,10 @@ void spi_dw_isr(const struct device *dev)
 
 	LOG_DBG("SPI %p int_status 0x%x - (tx: %d, rx: %d)", dev, int_status,
 		read_txflr(dev), read_rxflr(dev));
+
+	if (int_status == 0) {
+		return;
+	}
 
 	if (int_status & DW_SPI_ISR_ERRORS_MASK) {
 		error = -EIO;
@@ -615,6 +669,8 @@ static DEVICE_API(spi, dw_spi_api) = {
 
 int spi_dw_init(const struct device *dev)
 {
+	DEVICE_DT_INST_ASSUME_ANY(dev);
+
 	int err;
 	const struct spi_dw_config *info = dev->config;
 	struct spi_dw_data *spi = dev->data;

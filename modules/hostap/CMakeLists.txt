@@ -161,6 +161,10 @@ zephyr_library_sources(
   src/supp_events.c
 )
 
+zephyr_library_sources_ifdef(CONFIG_WIFI_NM_WPA_SUPPLICANT_PMKSA_CACHE
+  src/supp_pmksa.c
+)
+
 # Advanced features
 zephyr_library_sources_ifdef(CONFIG_WIFI_NM_WPA_SUPPLICANT_RRM
   ${WIFI_NM_WPA_SUPPLICANT_BASE}/op_classes.c
@@ -776,10 +780,6 @@ zephyr_compile_definitions(WPA_SUPPLICANT_CLEANUP_INTERVAL=${CONFIG_WIFI_NM_WPA_
 zephyr_compile_definitions_ifdef(CONFIG_WIFI_NM_HOSTAPD_AP
   HOSTAPD_CLEANUP_INTERVAL=${CONFIG_WIFI_NM_HOSTAPD_CLEANUP_INTERVAL}
 )
-
-if(NOT CONFIG_WIFI_NM_WPA_SUPPLICANT_CRYPTO_NONE)
-  zephyr_library_link_libraries_ifdef(CONFIG_MBEDTLS_BUILTIN mbedtls_iface)
-endif()
 
 if(CONFIG_SAE_PWE_EARLY_EXIT)
   message(WARNING "CONFIG_SAE_PWE_EARLY_EXIT is enabled, "

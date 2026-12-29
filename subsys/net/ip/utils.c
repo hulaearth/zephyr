@@ -848,6 +848,75 @@ int net_calc_chksum(struct net_pkt *pkt, uint8_t proto, uint16_t *out_chksum)
 
 	return 0;
 }
+
+#if defined(CONFIG_NET_PKT_RX_PAYLOAD_SUM)
+/* As net_calc_chksum(), but the payload part comes from the payload sum that
+ * the IPv4 reassembly put on the packet, so the payload is not read. Returns
+ * false, and the caller reads the payload, unless the stored sum covers the
+ * same bytes as net_calc_chksum() would read.
+ */
+static bool calc_chksum_from_rx_payload_sum(struct net_pkt *pkt, uint8_t proto,
+					    uint16_t *out_chksum)
+{
+	uint16_t payload_sum;
+	uint16_t sum = 0U;
+
+	if (!net_pkt_rx_payload_sum(pkt, &payload_sum)) {
+		return false;
+	}
+
+	/* One use only: a later check, maybe after a change, reads the payload */
+	net_pkt_clear_rx_payload_sum(pkt);
+
+	if (net_pkt_family(pkt) != NET_AF_INET || !net_pkt_is_ip_reassembled(pkt)) {
+		return false;
+	}
+
+	/* Only the UDP and ICMPv4 input use this path */
+	if (proto != NET_IPPROTO_UDP && proto != NET_IPPROTO_ICMP) {
+		return false;
+	}
+
+	/* UDP options are outside the checksum, but inside the stored sum */
+	if (proto == NET_IPPROTO_UDP && net_pkt_udp_opt_surplus_len(pkt) > 0U) {
+		return false;
+	}
+
+	/* The UDP pseudo header, as net_calc_chksum() computes it. ICMPv4 has none. */
+	if (proto == NET_IPPROTO_UDP) {
+		/* Source and destination address, read as one 8-byte field */
+		const uint8_t *addrs =
+			(const uint8_t *)NET_IPV4_HDR(pkt) + offsetof(struct net_ipv4_hdr, src);
+
+		sum = net_pkt_get_len(pkt) - net_pkt_ip_hdr_len(pkt) - net_pkt_ipv4_opts_len(pkt) +
+		      proto;
+		sum = calc_chksum(sum, addrs, 2 * sizeof(struct net_in_addr));
+	}
+
+	/* The stored sum is in the same domain: a number, network byte order */
+	sum += payload_sum;
+	if (sum < payload_sum) {
+		sum++;
+	}
+
+	sum = (sum == 0U) ? 0xffff : net_htons(sum);
+
+	if (out_chksum != NULL) {
+		*out_chksum = ~sum;
+	}
+
+	return true;
+}
+
+int net_calc_verify_chksum(struct net_pkt *pkt, uint8_t proto, uint16_t *out_chksum)
+{
+	if (calc_chksum_from_rx_payload_sum(pkt, proto, out_chksum)) {
+		return 0;
+	}
+
+	return net_calc_chksum(pkt, proto, out_chksum);
+}
+#endif /* CONFIG_NET_PKT_RX_PAYLOAD_SUM */
 #endif
 
 #if defined(CONFIG_NET_NATIVE_IPV4)
@@ -1129,9 +1198,10 @@ bool net_ipaddr_parse(const char *str, size_t str_len, struct net_sockaddr *addr
 const char *net_ipaddr_parse_mask(const char *str, size_t str_len,
 				  struct net_sockaddr *addr, uint8_t *mask_len)
 {
-	const char *next = NULL, *mask_ptr = NULL;
-	int parsed_mask_len = -1;
+	const char *next = NULL, *mask_ptr = NULL, *mask_end = NULL;
+	uint8_t max_mask_len;
 	bool ret = false;
+	size_t i;
 
 	if (str == NULL || str_len == 0 || addr == NULL || mask_len == NULL) {
 		return NULL;
@@ -1141,10 +1211,9 @@ const char *net_ipaddr_parse_mask(const char *str, size_t str_len,
 		return NULL;
 	}
 
-	for (int i = 0; i < str_len; i++) {
+	for (i = 0; i < str_len && str[i] != '\0'; i++) {
 		if (str[i] == ',' || str[i] == ' ') {
 			next = str + i + 1;
-			str_len = next - str - 1;
 			break;
 		}
 
@@ -1153,18 +1222,11 @@ const char *net_ipaddr_parse_mask(const char *str, size_t str_len,
 		}
 	}
 
+	str_len = i;
+
 	if (mask_ptr != NULL) {
-		char *endptr;
-
-		parsed_mask_len = strtoul(mask_ptr + 1, &endptr, 10);
-		if (*endptr != '\0') {
-			if (next == NULL) {
-				return NULL;
-			}
-		}
-
+		mask_end = str + str_len;
 		str_len = mask_ptr - str;
-		*mask_len = (uint8_t)parsed_mask_len;
 	}
 
 #if defined(CONFIG_NET_IPV4) && defined(CONFIG_NET_IPV6)
@@ -1183,12 +1245,30 @@ const char *net_ipaddr_parse_mask(const char *str, size_t str_len,
 		return NULL;
 	}
 
-	if (parsed_mask_len < 0) {
-		if (addr->sa_family == NET_AF_INET) {
-			*mask_len = 32;
-		} else if (addr->sa_family == NET_AF_INET6) {
-			*mask_len = 128;
+	max_mask_len = (addr->sa_family == NET_AF_INET) ? 32U : 128U;
+
+	if (mask_ptr != NULL) {
+		const char *ptr = mask_ptr + 1;
+		unsigned int parsed_mask_len = 0U;
+
+		for (; ptr < mask_end; ptr++) {
+			if (isdigit((unsigned char)*ptr) == 0) {
+				return NULL;
+			}
+
+			parsed_mask_len = parsed_mask_len * 10U + (unsigned int)(*ptr - '0');
+			if (parsed_mask_len > max_mask_len) {
+				return NULL;
+			}
 		}
+
+		if (ptr == mask_ptr + 1) {
+			return NULL;
+		}
+
+		*mask_len = (uint8_t)parsed_mask_len;
+	} else {
+		*mask_len = max_mask_len;
 	}
 
 	if (next != NULL) {

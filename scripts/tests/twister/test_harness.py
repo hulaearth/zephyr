@@ -9,7 +9,9 @@ This test file contains testsuites for the Harness classes of twister
 import logging as logger
 import os
 import re
+import sys
 import textwrap
+import time
 from unittest import mock
 
 import pytest
@@ -21,6 +23,7 @@ from twisterlib.harness import (
     HarnessImporter,
     Pytest,
     Robot,
+    Script,
     Test,
 )
 from twisterlib.statuses import TwisterStatus
@@ -30,7 +33,8 @@ from twisterlib.testsuitedata import HarnessConfig
 
 GTEST_START_STATE = " RUN      "
 GTEST_PASS_STATE = "       OK "
-GTEST_SKIP_STATE = " DISABLED "
+GTEST_SKIP_STATE = "  SKIPPED "
+GTEST_DISABLED_STATE = " DISABLED "
 GTEST_FAIL_STATE = "  FAILED  "
 SAMPLE_GTEST_START = (
     "[00:00:00.000,000] [0m<inf> label:  [==========] Running all tests.[0m"
@@ -1536,6 +1540,76 @@ def test_gtest_parametrized_one_skipped(gtest):
     )
 
 
+@pytest.mark.parametrize(
+    "line, expected_name",
+    [
+        (
+            SAMPLE_GTEST_FMT.format(
+                state=GTEST_DISABLED_STATE, suite="suite_name", test="DISABLED_test_name"
+            ),
+            "id.suite_name.DISABLED_test_name",
+        ),
+        (
+            SAMPLE_GTEST_PARAMETRIZED_FMT.format(
+                state=GTEST_DISABLED_STATE, suite="suite_name", test="test_name",
+                parametrized_idx=0,
+                parametrized_test_name="DISABLED_parametrized_test_name",
+            ),
+            "id.suite_name.test_name.0.DISABLED_parametrized_test_name",
+        ),
+    ],
+    ids=["plain", "parametrized"],
+)
+def test_gtest_disabled(gtest, line, expected_name):
+    # Google Test does not start a disabled test, so no start line precedes this one.
+    process_logs(gtest, [SAMPLE_GTEST_START, line])
+    assert gtest.status == TwisterStatus.NONE
+    assert gtest.tc is None
+    assert gtest.instance.get_case_by_name(expected_name).status == TwisterStatus.SKIP
+    assert gtest.instance.get_case_by_name(expected_name).reason == "Gtest disabled"
+
+
+def test_gtest_skipped_and_disabled_output(gtest):
+    # Output of Google Test 1.17.0, including the summary that repeats the skipped test.
+    process_logs(
+        gtest,
+        [
+            "[==========] Running 3 tests from 1 test suite.",
+            "[----------] Global test environment set-up.",
+            "[----------] 3 tests from suite_name",
+            "[ RUN      ] suite_name.pass",
+            "[       OK ] suite_name.pass (0 ms)",
+            "[ DISABLED ] suite_name.DISABLED_off",
+            "[ RUN      ] suite_name.runtime_skip",
+            "main.cpp:5: Skipped",
+            "not today",
+            "",
+            "[  SKIPPED ] suite_name.runtime_skip (0 ms)",
+            "[ RUN      ] suite_name.last",
+            "[       OK ] suite_name.last (0 ms)",
+            "[----------] 3 tests from suite_name (0 ms total)",
+            "",
+            "[----------] Global test environment tear-down",
+            "[==========] 3 tests from 1 test suite ran. (0 ms total)",
+            "[  PASSED  ] 2 tests.",
+            "[  SKIPPED ] 1 test, listed below:",
+            "[  SKIPPED ] suite_name.runtime_skip",
+            "",
+            "  YOU HAVE 1 DISABLED TEST",
+        ],
+    )
+    assert gtest.status == TwisterStatus.PASS
+    assert gtest.detected_suite_names == ["suite_name"]
+    assert {tc.name: tc.status for tc in gtest.instance.testcases} == {
+        "id.suite_name.pass": TwisterStatus.PASS,
+        "id.suite_name.DISABLED_off": TwisterStatus.SKIP,
+        "id.suite_name.runtime_skip": TwisterStatus.SKIP,
+        "id.suite_name.last": TwisterStatus.PASS,
+        "id": TwisterStatus.PASS,
+    }
+    assert gtest.instance.get_case_by_name("id.suite_name.runtime_skip").reason == "Gtest skip"
+
+
 def test_gtest_one_fail(gtest):
     process_logs(
         gtest,
@@ -2096,6 +2170,223 @@ def test_gtest_typed_tests_with_custom_type_names_are_distinct(gtest):
     assert gtest.status == TwisterStatus.PASS
     assert gtest.instance.get_case_by_name("id.Prefix.TypedSuite.MyInt.TestA").status == TwisterStatus.PASS
     assert gtest.instance.get_case_by_name("id.Prefix.TypedSuite.MyInt.TestB").status == TwisterStatus.PASS
+
+
+class FakeJobServer:
+    """Hands out a fixed number of job tokens without blocking, like twister's job server
+    when that many workers have finished."""
+
+    def __init__(self, free):
+        self.free = free
+        self.taken = 0
+        self.max_taken = 0
+
+    def try_get_job(self):
+        if self.taken >= self.free:
+            return None
+        self.taken += 1
+        self.max_taken = max(self.max_taken, self.taken)
+        return mock.Mock(release=self._release)
+
+    def _release(self):
+        self.taken -= 1
+
+
+requires_posix_shell = pytest.mark.skipif(sys.platform == "win32", reason="Runs shell scripts")
+
+
+def _wait_for_file(path):
+    """Return a script body that passes only if the file appears within about five seconds."""
+    return f"for i in $(seq 1 100); do [ -e {path} ] && exit 0; sleep 0.05; done\nexit 7\n"
+
+
+def _make_script_harness(tmp_path, scripts, parallel=True, free_jobs=0):
+    """Return a Script harness over the given {name: body} shell scripts in tmp_path."""
+    scripts_dir = tmp_path / "tests_scripts"
+    os.makedirs(scripts_dir, exist_ok=True)
+    for name, body in scripts.items():
+        path = scripts_dir / name
+        with open(path, "w") as file:
+            file.write("#!/bin/sh\n" + body)
+        os.chmod(path, 0o700)
+
+    instance = mock.Mock()
+    instance.testcases = []
+    instance.add_testcase.side_effect = lambda name, freeform=False: (
+        instance.testcases.append(TestCase(name)) or instance.testcases[-1]
+    )
+    instance.reason = ""
+    instance.testsuite.source_dir = str(tmp_path)
+    instance.testsuite.harness_config = HarnessConfig(
+        tests_scripts=["tests_scripts"], tests_scripts_parallel=parallel
+    )
+    instance.handler.options.extra_test_args = []
+    instance.platform.name = "mock_platform"
+
+    harness = Script()
+    harness.id = "tests.scripts"
+    harness.instance = instance
+    harness.jobserver = FakeJobServer(free_jobs)
+    harness.running_dir = str(tmp_path)
+    harness.source_dir = str(tmp_path)
+    harness.log_file_path = str(tmp_path / "twister_harness.log")
+    return harness
+
+
+SCRIPT_HARNESS_SCRIPTS = {
+    "a_pass.sh": "echo a-out\nexit 0\n",
+    "b_fail.sh": "echo b-out\nexit 3\n",
+    "c_pass.sh": "sleep 0.2\necho c-out\nexit 0\n",
+    "d_pass.sh": "echo d-out\nexit 0\n",
+}
+
+
+@requires_posix_shell
+@pytest.mark.parametrize("parallel, free_jobs", [(False, 0), (True, 0), (True, 3), (True, 16)])
+def test_script_run(tmp_path, parallel, free_jobs):
+    harness = _make_script_harness(tmp_path, SCRIPT_HARNESS_SCRIPTS, parallel, free_jobs)
+
+    assert harness.run(timeout=30) is True
+
+    assert harness.instance.status == TwisterStatus.FAIL
+    names = [tc.name for tc in harness.instance.testcases]
+    assert names == [
+        "tests.scripts.a_pass.sh",
+        "tests.scripts.b_fail.sh",
+        "tests.scripts.c_pass.sh",
+        "tests.scripts.d_pass.sh",
+    ]
+    statuses = [tc.status for tc in harness.instance.testcases]
+    assert statuses == [
+        TwisterStatus.PASS, TwisterStatus.FAIL, TwisterStatus.PASS, TwisterStatus.PASS
+    ]
+    failed = harness.instance.testcases[1]
+    assert failed.reason == "Script b_fail.sh failed with return code 3"
+    assert failed.output == "b-out"
+    assert all(tc.duration > 0 for tc in harness.instance.testcases)
+    assert harness.instance.execution_time >= max(
+        tc.duration for tc in harness.instance.testcases
+    )
+    # every extra job taken from the job server was given back
+    assert harness.jobserver.taken == 0
+    assert harness.jobserver.max_taken <= free_jobs
+
+    with open(harness.log_file_path) as file:
+        log = file.read()
+    # one block per script, in listing order, each with its own output and return code
+    assert log.index("a_pass.sh") < log.index("b_fail.sh") < log.index("c_pass.sh")
+    assert "a-out\n=== Return code: 0" in log
+    assert "b-out\n=== Return code: 3" in log
+    assert "c-out\n=== Return code: 0" in log
+
+
+@requires_posix_shell
+@pytest.mark.parametrize("parallel", [False, True])
+def test_script_run_timeout(tmp_path, parallel):
+    # a_slow.sh exits 0 when terminated: the timeout alone must fail its test case
+    harness = _make_script_harness(
+        tmp_path,
+        {"a_slow.sh": "trap 'exit 0' TERM\nsleep 5 &\nwait\n", "b_pass.sh": "exit 0\n"},
+        parallel=parallel,
+        free_jobs=1,
+    )
+
+    start = time.time()
+    harness.run(timeout=0.5)
+    elapsed = time.time() - start
+
+    assert harness.instance.status == TwisterStatus.FAIL
+    assert harness.instance.reason == "Test timeout"
+    assert harness.instance.testcases[0].status == TwisterStatus.FAIL
+    assert harness.instance.testcases[0].reason == "Script a_slow.sh timed out"
+    assert harness.instance.testcases[1].status == TwisterStatus.PASS
+    # bounded by the timeout, the process tree kill and the drain grace period
+    assert elapsed < 0.5 + 6 + Script.OUTPUT_DRAIN_GRACE + 2
+
+
+@requires_posix_shell
+@pytest.mark.parametrize(
+    "parallel, free_jobs, expected",
+    [(True, 1, TwisterStatus.PASS), (True, 0, TwisterStatus.FAIL), (False, 5, TwisterStatus.FAIL)],
+    ids=["free job", "no free job", "opted out"],
+)
+def test_script_run_parallel_overlap(tmp_path, parallel, free_jobs, expected):
+    # a_wait.sh passes only if b_flag.sh runs while it is waiting
+    flag = tmp_path / "b_started"
+    harness = _make_script_harness(
+        tmp_path,
+        {"a_wait.sh": _wait_for_file(flag), "b_flag.sh": f"touch {flag}\n"},
+        parallel=parallel,
+        free_jobs=free_jobs,
+    )
+
+    harness.run(timeout=30)
+
+    assert harness.instance.testcases[0].status == expected
+    assert harness.instance.testcases[1].status == TwisterStatus.PASS
+
+
+@requires_posix_shell
+def test_script_run_parallel_own_job_reused(tmp_path):
+    # b_wait.sh holds the only free job and passes only if c_flag.sh runs meanwhile, on the
+    # job that a_short.sh leaves behind when it ends
+    flag = tmp_path / "c_started"
+    harness = _make_script_harness(
+        tmp_path,
+        {"a_short.sh": "exit 0\n", "b_wait.sh": _wait_for_file(flag), "c_flag.sh": f"touch {flag}\n"},
+        free_jobs=1,
+    )
+
+    harness.run(timeout=30)
+
+    assert harness.instance.status == TwisterStatus.PASS
+    assert harness.jobserver.taken == 0
+
+
+@requires_posix_shell
+def test_script_run_parallel_job_budget(tmp_path):
+    # Each script logs how many scripts are in flight once it has started
+    in_flight = tmp_path / "in_flight"
+    os.makedirs(in_flight)
+    counts = tmp_path / "counts"
+    body = (
+        f"mkdir {in_flight}/$$\n"
+        f"ls {in_flight} | wc -l >> {counts}\n"
+        "sleep 0.1\n"
+        f"rmdir {in_flight}/$$\n"
+    )
+    harness = _make_script_harness(tmp_path, {f"s{i}.sh": body for i in range(8)}, free_jobs=2)
+
+    harness.run(timeout=30)
+
+    assert harness.instance.status == TwisterStatus.PASS
+    # the job the worker holds plus the two free ones
+    assert max(int(count) for count in counts.read_text().split()) <= 3
+
+
+@pytest.mark.parametrize("parallel", [False, True])
+def test_script_run_no_scripts(tmp_path, parallel):
+    harness = _make_script_harness(tmp_path, {}, parallel=parallel)
+
+    assert harness.run(timeout=30) is True
+
+    assert harness.instance.status == TwisterStatus.ERROR
+    assert harness.instance.reason == "Test scripts not found"
+
+
+@requires_posix_shell
+def test_script_run_parallel_record(tmp_path):
+    harness = _make_script_harness(
+        tmp_path,
+        {"a.sh": "sleep 0.2\necho 'val=1'\n", "b.sh": "echo 'val=2'\n", "c.sh": "echo 'val=3'\n"},
+        free_jobs=2,
+    )
+    harness.record_patterns = [re.compile(r"val=(?P<val>\d+)")]
+
+    harness.run(timeout=30)
+
+    assert harness.instance.status == TwisterStatus.PASS
+    assert harness.recording == [{"val": "1"}, {"val": "2"}, {"val": "3"}]
 
 
 def test_bsim_build(monkeypatch, tmp_path):

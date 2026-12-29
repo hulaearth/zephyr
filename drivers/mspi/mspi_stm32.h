@@ -8,6 +8,7 @@
 #define ZEPHYR_DRIVERS_MSPI_MSPI_STM32_H_
 
 #include <soc.h>
+#include <stm32cube_hal.h>
 #include <zephyr/kernel.h>
 #include <zephyr/device.h>
 #include <zephyr/drivers/dma.h>
@@ -210,11 +211,6 @@ struct mspi_stm32_data {
 #endif
 #endif
 };
-
-extern const uint32_t mspi_stm32_table_priority[];
-extern const uint32_t mspi_stm32_table_direction[];
-extern const uint32_t mspi_stm32_table_src_size[];
-extern const uint32_t mspi_stm32_table_dest_size[];
 
 #if defined(CONFIG_MSPI_TIMING)
 struct mspi_stm32_timing_cfg {

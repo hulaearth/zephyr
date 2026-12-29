@@ -225,6 +225,14 @@ static void gptp_handle_msg(struct net_pkt *pkt)
 		break;
 
 	case GPTP_PATH_DELAY_RESP_MESSAGE:
+		/* A static time transmitter sends no Pdelay_Req and does not
+		 * run the PdelayReq state machine, which releases this buffer.
+		 */
+		if (IS_ENABLED(CONFIG_NET_GPTP_STATIC_TIME_TRANSMITTER)) {
+			GPTP_STATS_INC(port, rx_ptp_packet_discard_count);
+			break;
+		}
+
 		if (GPTP_CHECK_LEN(pkt, GPTP_PDELAY_RESP_LEN)) {
 			NET_WARN("Invalid length for %s packet "
 				 "should have %zd bytes but has %zd bytes",
@@ -250,12 +258,15 @@ static void gptp_handle_msg(struct net_pkt *pkt)
 		break;
 
 	case GPTP_FOLLOWUP_MESSAGE:
-		if (GPTP_CHECK_LEN(pkt, GPTP_FOLLOW_UP_LEN)) {
+		/*
+		 * Some devices append extra data/padding after the mandatory
+		 * Follow_Up information TLV. Only the mandatory part is parsed
+		 * below, so reject only packets that are too short.
+		 */
+		if (GPTP_PACKET_LEN(pkt) < GPTP_FOLLOW_UP_LEN) {
 			NET_WARN("Invalid length for %s packet "
-				 "should have %zd bytes but has %zd bytes",
-				 "FOLLOWUP",
-				 GPTP_FOLLOW_UP_LEN,
-				 GPTP_PACKET_LEN(pkt));
+				 "should have at least %zd bytes but has %zd bytes",
+				 "FOLLOWUP", GPTP_FOLLOW_UP_LEN, GPTP_PACKET_LEN(pkt));
 			GPTP_STATS_INC(port, rx_ptp_packet_discard_count);
 			break;
 		}
@@ -276,6 +287,11 @@ static void gptp_handle_msg(struct net_pkt *pkt)
 		break;
 
 	case GPTP_PATH_DELAY_FOLLOWUP_MESSAGE:
+		if (IS_ENABLED(CONFIG_NET_GPTP_STATIC_TIME_TRANSMITTER)) {
+			GPTP_STATS_INC(port, rx_ptp_packet_discard_count);
+			break;
+		}
+
 		if (GPTP_CHECK_LEN(pkt, GPTP_PDELAY_RESP_FUP_LEN)) {
 			NET_WARN("Invalid length for %s packet "
 				 "should have %zd bytes but has %zd bytes",
@@ -375,6 +391,22 @@ static enum net_verdict net_gptp_recv(struct net_if *iface, uint16_t ptype,
 		/* The stack only supports PTP V2 and transportSpecific set
 		 * to 1 with IEEE802.1AS-2011.
 		 */
+		return NET_DROP;
+	}
+
+	/* An event message is only usable with its receive timestamp; the
+	 * driver leaves it unset when the hardware stamp could not be read.
+	 */
+	if (GPTP_IS_EVENT_MSG(hdr->message_type) &&
+	    !net_pkt_is_rx_timestamping(pkt)) {
+		int port = gptp_get_port_number(iface);
+
+		NET_DBG("No RX timestamp for event message %d", hdr->message_type);
+
+		if (port != -ENODEV) {
+			GPTP_STATS_INC(port, rx_ptp_packet_discard_count);
+		}
+
 		return NET_DROP;
 	}
 
@@ -587,6 +619,13 @@ static void gptp_state_machine(void)
 			}
 		} else {
 			GPTP_GLOBAL_DS()->selected_role[port] = GPTP_PORT_DISABLED;
+
+			/* Let the announce state machines see the port as
+			 * disabled, so that they drop what they hold and the
+			 * port role is selected again when the interface
+			 * returns.
+			 */
+			gptp_mi_port_bmca_state_machines(port);
 		}
 
 		port_ds->prev_ptt_port_enabled = port_ds->ptt_port_enabled;

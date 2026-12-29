@@ -1542,6 +1542,7 @@ def test_projectbuilder_process(
     pb.options.prep_artifacts_for_testing = options_prep_artifacts
     pb.options.runtime_artifact_cleanup = options_runtime_artifacts
     pb.options.cmake_only = options_cmake_only
+    pb.options.integration = False
     pb.options.post_build_checks = True
     pb.options.outdir = tmp_path
     pb.options.log_file = None
@@ -1579,6 +1580,35 @@ def test_projectbuilder_process(
 
     if expected_missing:
         pb.instance.add_missing_case_status.assert_called_with(*expected_missing)
+
+
+@pytest.mark.parametrize(
+    'integration, platform_name, expected_status, expected_filtered',
+    [
+        (False, 'dummy_platform', TwisterStatus.FILTER, 1),
+        (True, 'other_platform', TwisterStatus.FILTER, 1),
+        (True, 'dummy_platform', TwisterStatus.ERROR, 0),
+    ],
+    ids=['no integration', 'integration, other platform', 'integration platform'],
+)
+def test_projectbuilder_apply_runtime_filter(
+    mocked_jobserver, integration, platform_name, expected_status, expected_filtered
+):
+    instance_mock = mock.Mock()
+    instance_mock.platform.name = platform_name
+    instance_mock.testsuite.integration_platforms = ['dummy_platform']
+    instance_mock.filters = []
+    env_mock = mock.Mock()
+
+    pb = ProjectBuilder(instance_mock, env_mock, mocked_jobserver)
+    pb.options = mock.Mock(integration=integration)
+    results_mock = mock.Mock()
+
+    pb._apply_runtime_filter(results_mock)
+
+    assert pb.instance.status == expected_status
+    assert results_mock.filtered_runtime_increment.call_count == expected_filtered
+    pb.instance.add_missing_case_status.assert_called_once_with(expected_status)
 
 
 @pytest.mark.parametrize(
@@ -1833,7 +1863,8 @@ def test_projectbuilder_cleanup_device_testing_artifacts(
     pb.cleanup_artifacts.assert_called_once_with(
         [os.path.join('zephyr', 'file.bin'),
          os.path.join('zephyr', 'runners.yaml'),
-         os.path.join('zephyr', 'edt.pickle')]
+         os.path.join('zephyr', 'edt.pickle'),
+         os.path.join('zephyr', 'log_dictionary.json')]
     )
     pb._sanitize_files.assert_called_once()
 
@@ -1873,6 +1904,7 @@ def test_projectbuilder_cleanup_device_testing_artifacts_sysbuild(
             os.path.join('zephyr', 'file.bin'),
             os.path.join('zephyr', 'runners.yaml'),
             os.path.join('zephyr', 'edt.pickle'),
+            os.path.join('zephyr', 'log_dictionary.json'),
             'domains.yaml',
             os.path.join('main', 'build.ninja'),
             os.path.join('main', 'CMakeCache.txt'),
@@ -1881,6 +1913,7 @@ def test_projectbuilder_cleanup_device_testing_artifacts_sysbuild(
             os.path.join('main', 'zephyr', '.config'),
             os.path.join('main', 'zephyr', 'runners.yaml'),
             os.path.join('main', 'zephyr', 'edt.pickle'),
+            os.path.join('main', 'zephyr', 'log_dictionary.json'),
             os.path.join('ipc_radio', 'build.ninja'),
             os.path.join('ipc_radio', 'CMakeCache.txt'),
             os.path.join('ipc_radio', 'CMakeFiles', 'rules.ninja'),
@@ -1888,6 +1921,7 @@ def test_projectbuilder_cleanup_device_testing_artifacts_sysbuild(
             os.path.join('ipc_radio', 'zephyr', '.config'),
             os.path.join('ipc_radio', 'zephyr', 'runners.yaml'),
             os.path.join('ipc_radio', 'zephyr', 'edt.pickle'),
+            os.path.join('ipc_radio', 'zephyr', 'log_dictionary.json'),
         ]
     )
     pb._sanitize_files.assert_called_once()

@@ -90,7 +90,7 @@
 			compatible = "ilitek,ili9341";
 			reg = <0>;
 			mipi-max-frequency = <25000000>;
-			pixel-format = <0>;
+			pixel-format = "rgb565";
 			rotation = <0>;
 			width = <240>;
 			height = <320>;

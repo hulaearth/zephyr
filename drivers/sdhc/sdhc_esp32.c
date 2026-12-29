@@ -1828,7 +1828,8 @@ static int sdhc_esp32_controller_init(const struct device *dev)
 	/* Enable DMA */
 	sdmmc_ll_init_dma(sdio_hw);
 
-#if defined(CONFIG_ESP32_PM_POWER_DOWN_PERIPHERAL_IN_LIGHT_SLEEP) && defined(SOC_PM_SUPPORT_CNNT_PD)
+#if defined(CONFIG_SOC_FAMILY_ESPRESSIF_PM_POWER_DOWN_PERIPHERAL_IN_LIGHT_SLEEP) &&                \
+	defined(SOC_PM_SUPPORT_CNNT_PD)
 	/*
 	 * The host has no sleep retention and sits in the CNNT domain, which
 	 * powers down together with TOP. Keep CNNT on so TOP can still power
@@ -2081,7 +2082,7 @@ static DEVICE_API(sdhc, sdhc_api) = {
 		.timing = SDHC_TIMING_LEGACY,                                                      \
 		.s_host_ctx = {.event_queue = &sdhc##n##_queue}};                                  \
                                                                                                    \
-	DEVICE_DT_INST_DEFINE(n, &sdhc_esp32_init, NULL, &sdhc_esp32_##n##_data,                   \
+	DEVICE_DT_INST_DEFINE(n, sdhc_esp32_init, NULL, &sdhc_esp32_##n##_data,                    \
 			      &sdhc_esp32_##n##_config, POST_KERNEL, CONFIG_SDHC_INIT_PRIORITY,    \
 			      &sdhc_api);
 

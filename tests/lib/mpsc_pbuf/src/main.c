@@ -446,8 +446,8 @@ void benchmark_item_put_data(bool pow2)
 	for (uintptr_t i = 0; i < repeat; i++) {
 		test_ext_item.data_ext.hdr.data = i;
 		test_ext_item.data_ext.data = (void *)i;
-		mpsc_pbuf_put_data(&buffer, (uint32_t *)&test_ext_item,
-				    PUT_EXT_LEN);
+		(void)mpsc_pbuf_write_data(&buffer, (uint32_t *)&test_ext_item,
+				    PUT_EXT_LEN, K_NO_WAIT);
 	}
 
 	cyc = get_cyc() - cyc;
@@ -502,7 +502,7 @@ void item_put_data_overwrite(bool pow2)
 		item.hdr.data = i;
 		vitem = (uint32_t *)&item;
 		zassert_true(IS_PTR_ALIGNED(vitem, uint32_t), "unaligned ptr");
-		mpsc_pbuf_put_data(&buffer, (uint32_t *)vitem, len);
+		(void)mpsc_pbuf_write_data(&buffer, (uint32_t *)vitem, len, K_NO_WAIT);
 	}
 
 	zassert_equal(drop_cnt, exp_drop_cnt,
@@ -584,6 +584,104 @@ ZTEST(log_buffer, test_item_max_alloc)
 {
 	item_max_alloc(true);
 	item_max_alloc(false);
+}
+
+static void claim_full_buffer(bool overwrite, uint32_t len)
+{
+	struct mpsc_pbuf_buffer buffer;
+	struct test_data_var *packet;
+	const union mpsc_pbuf_generic *claimed[2];
+	uint32_t cnt = 8 / len;
+
+	init(&buffer, 8, overwrite);
+
+	/* Fill the whole buffer. */
+	for (int i = 0; i < cnt; i++) {
+		packet = (struct test_data_var *)mpsc_pbuf_alloc(&buffer, len, K_NO_WAIT);
+		zassert_true(packet != NULL);
+		packet->hdr.len = len;
+		packet->hdr.data = i;
+		mpsc_pbuf_commit(&buffer, (union mpsc_pbuf_generic *)packet);
+	}
+
+	for (int i = 0; i < cnt; i++) {
+		claimed[i] = mpsc_pbuf_claim(&buffer);
+		zassert_true(claimed[i] != NULL);
+		zassert_equal(((struct test_data_var *)claimed[i])->hdr.data, i);
+	}
+
+	/* Every packet is claimed, so nothing is left to read. */
+	zassert_false(mpsc_pbuf_is_pending(&buffer));
+	zassert_is_null(mpsc_pbuf_claim(&buffer));
+
+	for (int i = 0; i < cnt; i++) {
+		mpsc_pbuf_free(&buffer, claimed[i]);
+	}
+
+	zassert_false(mpsc_pbuf_is_pending(&buffer));
+	zassert_is_null(mpsc_pbuf_claim(&buffer));
+}
+
+ZTEST(log_buffer, test_claim_full_buffer)
+{
+	claim_full_buffer(false, 4);
+	claim_full_buffer(true, 4);
+	claim_full_buffer(false, 8);
+	claim_full_buffer(true, 8);
+}
+
+ZTEST(log_buffer, test_claim_overwrite_wrap_to_claimed)
+{
+	struct mpsc_pbuf_buffer buffer;
+	struct test_data_var *packet;
+	const union mpsc_pbuf_generic *claimed = NULL;
+	const union mpsc_pbuf_generic *item;
+
+	init(&buffer, 12, true);
+	exp_drop_cnt = 2;
+	exp_dropped_len[0] = 4;
+	exp_dropped_data[0] = 1;
+	exp_dropped_len[1] = 4;
+	exp_dropped_data[1] = 2;
+
+	/* Packet 0 is claimed after the buffer is full. Packets 3 and 4
+	 * overwrite packets 1 and 2, so the read index wraps back to the
+	 * claimed packet with unread packets behind it.
+	 */
+	for (int i = 0; i < 5; i++) {
+		if (i == 3) {
+			claimed = mpsc_pbuf_claim(&buffer);
+			zassert_true(claimed != NULL);
+			zassert_equal(((struct test_data_var *)claimed)->hdr.data, 0);
+		}
+
+		packet = (struct test_data_var *)mpsc_pbuf_alloc(&buffer, 4, K_NO_WAIT);
+		zassert_true(packet != NULL);
+		packet->hdr.len = 4;
+		packet->hdr.data = i;
+		for (int j = 0; j < 3; j++) {
+			packet->data[j] = i;
+		}
+		mpsc_pbuf_commit(&buffer, (union mpsc_pbuf_generic *)packet);
+	}
+
+	zassert_equal(drop_cnt, 2);
+
+	/* Packet 0 must not be claimed again. */
+	zassert_is_null(mpsc_pbuf_claim(&buffer));
+
+	/* Unread packets are claimed in order once packet 0 is freed. */
+	mpsc_pbuf_free(&buffer, claimed);
+
+	for (int i = 3; i < 5; i++) {
+		item = mpsc_pbuf_claim(&buffer);
+		zassert_true(item != NULL);
+		zassert_equal(((struct test_data_var *)item)->hdr.data, i);
+		mpsc_pbuf_free(&buffer, item);
+	}
+
+	zassert_false(mpsc_pbuf_is_pending(&buffer));
+	zassert_is_null(mpsc_pbuf_claim(&buffer));
 }
 
 static uint32_t saturate_buffer_uneven(struct mpsc_pbuf_buffer *buffer,
@@ -1313,8 +1411,8 @@ static void check_usage(struct mpsc_pbuf_buffer *buffer,
 	int err;
 
 	mpsc_pbuf_get_utilization(buffer, &size, &usage);
-	zassert_equal(size / sizeof(int), buffer->config->size - 1, "%d: got:%d, exp:%d",
-			line, (uint32_t)(size / sizeof(int)), buffer->config->size - 1);
+	zassert_equal(size / sizeof(int), buffer->config->size, "%d: got:%d, exp:%d",
+			line, (uint32_t)(size / sizeof(int)), buffer->config->size);
 	zassert_equal(usage, now, "%d: got:%d, exp:%d", line, usage, now);
 
 	err = mpsc_pbuf_get_max_utilization(buffer, &usage);
@@ -1397,7 +1495,7 @@ ZTEST(log_buffer, test_utilization)
 		}
 	};
 
-	mpsc_pbuf_put_data(&buffer, (uint32_t *)&test_ext_item2, PUT_EXT_LEN);
+	(void)mpsc_pbuf_write_data(&buffer, (uint32_t *)&test_ext_item2, PUT_EXT_LEN, K_NO_WAIT);
 
 	CHECK_USAGE(&buffer, PUT_EXT_LEN, 1 + PUT_EXT_LEN);
 

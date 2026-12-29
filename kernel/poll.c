@@ -508,6 +508,24 @@ bool z_handle_obj_poll_events(sys_dlist_t *events, uint32_t state)
 	return (poll_event != NULL);
 }
 
+bool z_handle_obj_poll_events_all(sys_dlist_t *events, uint32_t state)
+{
+	struct k_poll_event *poll_event;
+	bool signaled = false;
+	k_spinlock_key_t key = k_spin_lock(&poll_lock);
+
+	poll_event = (struct k_poll_event *)sys_dlist_get(events);
+	while (poll_event != NULL) {
+		(void)signal_poll_event(poll_event, state);
+		signaled = true;
+		poll_event = (struct k_poll_event *)sys_dlist_get(events);
+	}
+
+	k_spin_unlock(&poll_lock, key);
+
+	return signaled;
+}
+
 void z_impl_k_poll_signal_init(struct k_poll_signal *sig)
 {
 	sys_dlist_init(&sig->poll_events);
@@ -620,9 +638,6 @@ static void triggered_work_handler(struct k_work *work)
 	twork->workq = NULL;
 	twork->real_handler(work);
 }
-
-extern int z_work_submit_to_queue(struct k_work_q *queue,
-			 struct k_work *work);
 
 static void triggered_work_expiration_handler(struct _timeout *timeout)
 {
@@ -793,7 +808,7 @@ int k_work_poll_submit_to_queue(struct k_work_q *work_q,
 			 "Some events were not registered!\n");
 
 		/* Setup timeout if such action is requested */
-		z_add_timeout(&work->timeout, triggered_work_expiration_handler, timeout);
+		(void)z_add_timeout(&work->timeout, triggered_work_expiration_handler, timeout);
 
 		/* From now, any event will result in submitted work. */
 		work->poller.mode = MODE_TRIGGERED;

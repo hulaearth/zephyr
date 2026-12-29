@@ -1212,6 +1212,93 @@ ZTEST(conn_mgr_monitor, test_DAD)
 			"NET_EVENT_L4_CONNECTED should be fired after DAD success.");
 }
 
+/* Holds the delivery of a DAD success on if_simp_a once armed, see
+ * test_DAD_while_iface_locked. Its name sorts it ahead of the conn_mgr IPv6 handler.
+ */
+static K_SEM_DEFINE(dad_hold_entered, 0, 1);
+static K_SEM_DEFINE(dad_hold_release, 0, 1);
+static atomic_t dad_hold_armed;
+
+static void a_dad_hold_handler(uint64_t mgmt_event, struct net_if *iface, void *info,
+			       size_t info_length, void *user_data)
+{
+	ARG_UNUSED(mgmt_event);
+	ARG_UNUSED(info);
+	ARG_UNUSED(info_length);
+	ARG_UNUSED(user_data);
+
+	if (iface != if_simp_a || !atomic_cas(&dad_hold_armed, 1, 0)) {
+		return;
+	}
+
+	k_sem_give(&dad_hold_entered);
+	(void)k_sem_take(&dad_hold_release, K_SECONDS(2));
+}
+
+NET_MGMT_REGISTER_EVENT_HANDLER(a_dad_hold, NET_EVENT_IPV6_DAD_SUCCEED, a_dad_hold_handler, NULL);
+
+static K_THREAD_STACK_DEFINE(addr_add_stack, 2048);
+static struct k_thread addr_add_thread;
+
+static void addr_add_fn(void *p1, void *p2, void *p3)
+{
+	ARG_UNUSED(p2);
+	ARG_UNUSED(p3);
+
+	(void)net_if_ipv6_addr_add(p1, &test_ipv6_b, NET_ADDR_MANUAL, 0);
+}
+
+static bool iface_lock_held(struct net_if *iface)
+{
+	if (k_mutex_lock(&iface->lock, K_NO_WAIT) == 0) {
+		k_mutex_unlock(&iface->lock);
+		return false;
+	}
+
+	return true;
+}
+
+/* With direct event delivery, a DAD success is raised without the iface lock and its handlers
+ * run with the net_mgmt callback lock held. An address added meanwhile holds the iface lock while
+ * it waits for that lock to raise its own event, so the conn_mgr handler must not take the iface
+ * lock.
+ */
+ZTEST(conn_mgr_monitor, test_DAD_while_iface_locked)
+{
+	struct test_stats stats;
+
+	Z_TEST_SKIP_IFNDEF(CONFIG_NET_IPV6_DAD);
+	Z_TEST_SKIP_IFNDEF(CONFIG_NET_MGMT_EVENT_DIRECT);
+
+	zassert_equal(net_if_up(if_simp_a), 0, "net_if_up should succeed.");
+
+	/* Let DAD of the link-local address finish before arming the hold */
+	k_sleep(DAD_WAIT_TIME);
+	k_sem_reset(&dad_hold_entered);
+	atomic_set(&dad_hold_armed, 1);
+
+	zassert_not_null(net_if_ipv6_addr_add(if_simp_a, &test_ipv6_a, NET_ADDR_MANUAL, 0),
+			 "IPv6 address should be added.");
+	zassert_ok(k_sem_take(&dad_hold_entered, K_SECONDS(1)), "DAD should succeed.");
+
+	k_thread_create(&addr_add_thread, addr_add_stack, K_THREAD_STACK_SIZEOF(addr_add_stack),
+			addr_add_fn, if_simp_a, NULL, NULL,
+			k_thread_priority_get(k_current_get()), 0, K_NO_WAIT);
+
+	/* The second address add now holds the iface lock */
+	zassert_true(WAIT_FOR(iface_lock_held(if_simp_a), USEC_PER_SEC, k_msleep(1)),
+		     "Second address add should hold the iface lock.");
+	k_sem_give(&dad_hold_release);
+
+	zassert_ok(k_thread_join(&addr_add_thread, K_SECONDS(1)),
+		   "Second address add should not block.");
+
+	wait_for_events(TEST_EXPECT_L4_CONNECTED, EVENT_WAIT_TIME);
+	stats = get_reset_stats();
+	zexpect_equal(stats.conn_count_gen, 1,
+		      "NET_EVENT_L4_CONNECTED should be fired after DAD success.");
+}
+
 /* Test whether ignoring and un-ignoring a ready iface fires the appropriate events */
 ZTEST(conn_mgr_monitor, test_ignore_while_ready)
 {
@@ -1298,6 +1385,63 @@ ZTEST(conn_mgr_monitor, test_ignore_while_ready)
 		"No events should be fired if disconnecting iface is ignored.");
 	zassert_equal(stats.event_count_ipv6, 0,
 		"No events should be fired if disconnecting iface is ignored.");
+}
+
+/* Get the first iface the connection manager cannot monitor */
+static struct net_if *get_untracked_iface(void)
+{
+	struct net_if *iface = net_if_get_by_index(CONN_MGR_IFACE_MAX + 1);
+
+	zassert_not_null(iface, "Test needs more ifaces than CONN_MGR_IFACE_MAX");
+	zassert_true(iface != if_simp_a && iface != if_simp_b && iface != if_conn_a &&
+		     iface != if_conn_b && iface != if_dummy_eth,
+		     "Untracked iface must not be one used by other tests");
+
+	return iface;
+}
+
+/* Ifaces beyond CONN_MGR_IFACE_MAX have no state */
+ZTEST(conn_mgr_monitor, test_untracked_iface_state)
+{
+	zexpect_not_equal(conn_mgr_if_state(if_simp_a), CONN_MGR_IF_STATE_INVALID,
+			  "if_simp_a should have a state.");
+	zexpect_equal(conn_mgr_if_state(get_untracked_iface()), CONN_MGR_IF_STATE_INVALID,
+		      "Untracked iface should have no state.");
+	zexpect_equal(conn_mgr_if_state(NULL), CONN_MGR_IF_STATE_INVALID,
+		      "Unknown iface should have no state.");
+}
+
+/* Changes to an iface beyond CONN_MGR_IFACE_MAX are ignored and affect no other iface */
+ZTEST(conn_mgr_monitor, test_untracked_iface_changes)
+{
+	struct net_if *iface = get_untracked_iface();
+	uint16_t state = conn_mgr_if_state(if_simp_a);
+	struct test_stats stats;
+
+	conn_mgr_ignore_iface(iface);
+	zexpect_false(conn_mgr_is_iface_ignored(iface), "Untracked iface cannot be ignored.");
+	conn_mgr_watch_iface(iface);
+	zexpect_false(conn_mgr_is_iface_ignored(iface), "Untracked iface cannot be ignored.");
+
+	zassert_not_null(net_if_ipv4_addr_add(iface, &test_ipv4_a, NET_ADDR_MANUAL, 0),
+			 "IPv4 address should be added to the untracked iface.");
+	zassert_equal(net_if_up(iface), 0, "net_if_up should succeed for the untracked iface.");
+	k_sleep(EVENT_WAIT_TIME);
+	zassert_equal(net_if_down(iface), 0,
+		      "net_if_down should succeed for the untracked iface.");
+	zassert_true(net_if_ipv4_addr_rm(iface, &test_ipv4_a),
+		     "IPv4 address should be removed from the untracked iface.");
+	k_sleep(EVENT_WAIT_TIME);
+
+	stats = get_reset_stats();
+	zexpect_equal(stats.event_count_gen, 0, "No events should be fired for untracked iface.");
+	zexpect_equal(stats.event_count_iface, 0,
+		      "No events should be fired for untracked iface.");
+	zexpect_equal(stats.event_count_ipv4, 0,
+		      "No IPv4 events should be fired for untracked iface.");
+	zexpect_equal(conn_mgr_if_state(if_simp_a), state, "if_simp_a should not be affected.");
+	zexpect_equal(conn_mgr_if_state(iface), CONN_MGR_IF_STATE_INVALID,
+		      "Untracked iface should have no state.");
 }
 
 /* Test L2 and iface ignore API */

@@ -575,12 +575,11 @@ static DEVICE_API(video, video_stm32_dcmi_driver_api) = {
 static int video_stm32_dcmi_init_controls(const struct device *dev)
 {
 	struct video_stm32_dcmi_data *data = dev->data;
-	struct video_stm32_dcmi_ctrls *ctrls = &data->ctrls;
 	const struct video_stm32_dcmi_config *config = dev->config;
 
-	return video_init_ctrl(&ctrls->snapshot, dev, VIDEO_CID_ST_SNAPSHOT_MODE,
-			       (struct video_ctrl_range){.min = 0, .max = 1, .step = 1,
-							 .def = config->snapshot_mode});
+	data->ctrls.snapshot.range.def = config->snapshot_mode;
+
+	return video_register_ctrl(&data->ctrls.snapshot, dev);
 }
 
 static void video_stm32_dcmi_irq_config_func(const struct device *dev)
@@ -597,8 +596,7 @@ static void video_stm32_dcmi_irq_config_func(const struct device *dev)
 				DT_PHANDLE_BY_IDX(DT_DRV_INST(0), dmas, 0)),		\
 	.cfg = {									\
 		.dma_slot = STM32_DT_INST_DMA_SLOT_BY_IDX(index, 0),			\
-		.channel_direction = STM32_DMA_CONFIG_DIRECTION(			\
-			STM32_DT_INST_DMA_CHANNEL_CONFIG_BY_IDX(index, 0)),		\
+		.channel_direction = src_dev##_TO_##dest_dev,				\
 		.source_data_size = STM32_DMA_CONFIG_##src_dev##_DATA_SIZE(		\
 			STM32_DT_INST_DMA_CHANNEL_CONFIG_BY_IDX(index, 0)),		\
 		.dest_data_size = STM32_DMA_CONFIG_##dest_dev##_DATA_SIZE(		\
@@ -622,14 +620,15 @@ PINCTRL_DT_INST_DEFINE(0);
 	(bus_width) == 14 ? DCMI_EXTEND_DATA_14B :					\
 	DCMI_EXTEND_DATA_8B)
 
-#define DCMI_DMA_CHANNEL(id, src, dest)							\
+#define DCMI_DMA_CHANNEL(id)								\
 	.dma = {									\
 		COND_CODE_1(DT_INST_DMAS_HAS_IDX(id, 0),				\
-			(DCMI_DMA_CHANNEL_INIT(id, src, dest)),				\
+			(DCMI_DMA_CHANNEL_INIT(id, PERIPHERAL, MEMORY)),		\
 			(NULL))								\
 	},
 
 static struct video_stm32_dcmi_data video_stm32_dcmi_data_0 = {
+	.ctrls.snapshot = {.id = VIDEO_CID_ST_SNAPSHOT_MODE, .range = {.max = 1}},
 	.hdcmi = {
 		.Instance = (DCMI_TypeDef *) DT_INST_REG_ADDR(0),
 		.Init = {
@@ -654,7 +653,7 @@ static struct video_stm32_dcmi_data video_stm32_dcmi_data_0 = {
 				.LineSelectStart = DCMI_OELS_ODD,
 		},
 	},
-	DCMI_DMA_CHANNEL(0, PERIPHERAL, MEMORY)
+	DCMI_DMA_CHANNEL(0)
 };
 
 #define SOURCE_DEV(n) DEVICE_DT_GET(DT_NODE_REMOTE_DEVICE(DT_INST_ENDPOINT_BY_ID(n, 0, 0)))
@@ -722,7 +721,7 @@ static int video_stm32_dcmi_init(const struct device *dev)
 	return err;
 }
 
-DEVICE_DT_INST_DEFINE(0, &video_stm32_dcmi_init,
+DEVICE_DT_INST_DEFINE(0, video_stm32_dcmi_init,
 		    NULL, &video_stm32_dcmi_data_0,
 		    &video_stm32_dcmi_config_0,
 		    POST_KERNEL, CONFIG_VIDEO_INIT_PRIORITY,

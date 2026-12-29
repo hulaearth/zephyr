@@ -7,6 +7,7 @@
 #include <zephyr/sys/math_extras.h>
 #include <kswap.h>
 #include <ksched.h>
+#include <ksmp.h>
 #include <ipi.h>
 
 #if defined(CONFIG_IPI_OPTIMIZE_IDLE) && defined(CONFIG_PM)
@@ -209,8 +210,14 @@ atomic_val_t ipi_mask_create(struct k_thread *thread)
 		}
 #endif
 
+		/*
+		 * An idle thread counts as preemptible. pm_system_suspend()
+		 * holds the scheduler lock on it while the CPU is in a PM
+		 * state, and only an interrupt ends that state.
+		 */
 		if ((z_sched_prio_cmp(cpu_thread, thread) < 0 &&
-		     thread_is_preemptible(cpu_thread)) ||
+		     (thread_is_preemptible(cpu_thread) ||
+		      z_is_idle_thread_object(cpu_thread))) ||
 		    thread_is_metairq(thread)) {
 			ipi_mask |= BIT(i);
 		}
@@ -343,6 +350,8 @@ void z_sched_ipi(void)
 	/* NOTE: When adding code to this, make sure this is called
 	 * at appropriate location when !CONFIG_SCHED_IPI_SUPPORTED.
 	 */
+	z_fatal_ipi();
+
 #ifdef CONFIG_TRACE_SCHED_IPI
 	z_trace_sched_ipi();
 #endif /* CONFIG_TRACE_SCHED_IPI */

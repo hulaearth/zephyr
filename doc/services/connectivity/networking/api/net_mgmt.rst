@@ -127,9 +127,30 @@ Or similarly using :c:macro:`NET_MGMT_REGISTER_EVENT_HANDLER`.
 
 .. note::
 
+   With :kconfig:option:`CONFIG_NET_MGMT_EVENT_DIRECT`, the handlers run in the
+   thread that emits the event, with the network management callback lock held,
+   and that thread may hold the lock of a network interface. A handler must not
+   block and must not call functions that lock a network interface, such as most
+   ``net_if`` functions, or take a lock that is held while an event is emitted.
+   Otherwise two threads emitting events can deadlock. Defer such work to another
+   thread or a work queue. With the other event scheduling options, the handlers
+   run in a dedicated thread or in the system work queue.
+
+.. note::
+
    The ``info`` and ``info_length`` arguments are only usable if
    :kconfig:option:`CONFIG_NET_MGMT_EVENT_INFO` is enabled. Otherwise these are
    ``NULL`` and zero.
+
+   A network subsystem can use :ref:`Memref <memref>` for event data that exceeds the
+   queue's copy buffer. The subsystem that produces the event selects the internal
+   :kconfig:option:`CONFIG_NET_MGMT_EVENT_OWNED_INFO` option. Applications receive
+   these events through the same callbacks as other events.
+
+   Callbacks borrow the read-only payload. Copy any data you need before the callback
+   returns. For these events, :c:func:`net_mgmt_event_wait` and
+   :c:func:`net_mgmt_event_wait_on_iface` return a ``NULL`` data pointer and zero length.
+   Network management sockets receive a copy of the payload.
 
 .. code-block:: c
 

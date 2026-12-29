@@ -45,9 +45,12 @@ LOG_MODULE_REGISTER(lorawan_native_engine, CONFIG_LORAWAN_LOG_LEVEL);
 
 K_MSGQ_DEFINE_STATIC_TYPE(engine_msgq, struct lwan_req, ENGINE_MSGQ_DEPTH);
 
-static K_THREAD_STACK_DEFINE(engine_stack,
+static K_KERNEL_STACK_DEFINE(engine_stack,
 			     CONFIG_LORAWAN_NATIVE_ENGINE_STACK_SIZE);
 static struct k_thread engine_thread;
+#if defined(CONFIG_ZTEST)
+static bool engine_running;
+#endif /* CONFIG_ZTEST */
 
 static bool engine_req_needs_join(const struct lwan_req *req)
 {
@@ -57,6 +60,8 @@ static bool engine_req_needs_join(const struct lwan_req *req)
 	case LWAN_REQ_LINK_CHECK:
 		/* The forced empty uplink needs an established session */
 		return ((const struct lwan_link_check_req *)req->data)->force_request;
+	case LWAN_REQ_DEVICE_TIME:
+		return ((const struct lwan_device_time_req *)req->data)->force_request;
 	default:
 		return false;
 	}
@@ -90,12 +95,27 @@ static void engine_thread_fn(void *p1, void *p2, void *p3)
 void engine_init(struct lwan_ctx *ctx)
 {
 	k_thread_create(&engine_thread, engine_stack,
-			K_THREAD_STACK_SIZEOF(engine_stack),
+			K_KERNEL_STACK_SIZEOF(engine_stack),
 			engine_thread_fn, ctx, NULL, NULL,
 			CONFIG_LORAWAN_NATIVE_ENGINE_PRIORITY,
 			0, K_NO_WAIT);
 	k_thread_name_set(&engine_thread, "lorawan_engine");
+#if defined(CONFIG_ZTEST)
+	engine_running = true;
+#endif /* CONFIG_ZTEST */
 }
+
+#if defined(CONFIG_ZTEST)
+void engine_stop(void)
+{
+	if (engine_running) {
+		k_thread_abort(&engine_thread);
+		engine_running = false;
+	}
+
+	k_msgq_purge(&engine_msgq);
+}
+#endif /* CONFIG_ZTEST */
 
 int engine_post_req_wait(struct lwan_req *req)
 {

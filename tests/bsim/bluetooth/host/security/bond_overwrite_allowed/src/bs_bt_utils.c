@@ -51,12 +51,8 @@ BT_CONN_CB_DEFINE(conn_callbacks) = {
 
 void clear_g_conn(void)
 {
-	struct bt_conn *conn;
-
-	conn = g_conn;
-	g_conn = NULL;
-	TEST_ASSERT(conn, "Test error: No g_conn!");
-	bt_conn_unref(conn);
+	TEST_ASSERT(g_conn != NULL, "Test error: No g_conn!");
+	bt_conn_drop(&g_conn);
 }
 
 /* The following flags are raised by events and lowered by test code. */
@@ -70,6 +66,10 @@ static void pairing_failed(struct bt_conn *conn, enum bt_security_err reason)
 
 static void pairing_complete(struct bt_conn *conn, bool bonded)
 {
+	/* Completing a pairing stores keys, which does not belong on this queue */
+	TEST_ASSERT(k_current_get() != k_work_queue_thread_get(&k_sys_work_q),
+		    "Pairing completed on the system workqueue");
+
 	SET_FLAG(flag_pairing_complete);
 }
 

@@ -57,6 +57,11 @@ K_APPMEM_PARTITION_DEFINE(default_part);
 K_APP_BMEM(default_part) volatile bool default_bool;
 /* Partition unique to alternate domain */
 K_APPMEM_PARTITION_DEFINE(alt_part);
+
+/* Set when alt_part is successfully added to the default domain, so the
+ * matching remove test knows whether there is anything to remove.
+ */
+static bool alt_part_added;
 K_APP_BMEM(alt_part) volatile bool alt_bool;
 
 static struct k_thread test_thread;
@@ -1167,6 +1172,20 @@ ZTEST(userspace_domain, test_userspace_domain_add_thread_drop_to_user)
 	drop_user(&alt_bool);
 }
 
+/* Set by an add_part test that skips, so that the remove_part test relying
+ * on the partition it adds skips too.
+ */
+static bool alt_part_add_skipped;
+
+/* The default domain has no free slot for alt_part. This happens on MPU
+ * targets with few regions once another static region, such as the gcov
+ * accounting area of CONFIG_COVERAGE_GCOV, is in use.
+ */
+static bool default_domain_is_full(void)
+{
+	return (int)k_mem_domain_default.num_partitions >= arch_mem_domain_max_partitions_get();
+}
+
 /**
  * @brief Verify a partition added to a domain is visible after dropping to user.
  *
@@ -1188,11 +1207,17 @@ ZTEST(userspace_domain, test_userspace_domain_add_thread_drop_to_user)
  */
 ZTEST(userspace_domain, test_userspace_domain_add_part_drop_to_user)
 {
+	alt_part_add_skipped = default_domain_is_full();
+	if (alt_part_add_skipped) {
+		ztest_test_skip();
+	}
+
 	clear_fault();
 
-	zassert_equal(
-		k_mem_domain_add_partition(&k_mem_domain_default, &alt_part),
-		0, "failed to add memory partition");
+	int ret = k_mem_domain_add_partition(&k_mem_domain_default, &alt_part);
+
+	zassert_equal(ret, 0, "failed to add memory partition");
+	alt_part_added = true;
 
 	drop_user(&alt_bool);
 }
@@ -1219,14 +1244,27 @@ ZTEST(userspace_domain, test_userspace_domain_add_part_drop_to_user)
  */
 ZTEST(userspace_domain, test_userspace_domain_remove_part_drop_to_user)
 {
+	if (alt_part_add_skipped) {
+		ztest_test_skip();
+	}
+
 	/* We added alt_part to the default domain in the previous test,
 	 * remove it, and then try to access again.
 	 */
 	set_fault(K_ERR_CPU_EXCEPTION);
 
-	zassert_equal(
-		k_mem_domain_remove_partition(&k_mem_domain_default, &alt_part),
-		0, "failed to remove partition");
+	if (!alt_part_added) {
+		/* The matching add test skipped (default domain full), so
+		 * alt_part was never added and there is nothing to remove.
+		 */
+		clear_fault();
+		ztest_test_skip();
+	}
+
+	int ret = k_mem_domain_remove_partition(&k_mem_domain_default, &alt_part);
+
+	zassert_equal(ret, 0, "failed to remove partition");
+	alt_part_added = false;
 
 	drop_user(&alt_bool);
 }
@@ -1278,11 +1316,17 @@ ZTEST(userspace_domain_ctx, test_userspace_domain_add_thread_context_switch)
  */
 ZTEST(userspace_domain_ctx, test_userspace_domain_add_part_context_switch)
 {
+	alt_part_add_skipped = default_domain_is_full();
+	if (alt_part_add_skipped) {
+		ztest_test_skip();
+	}
+
 	clear_fault();
 
-	zassert_equal(
-		k_mem_domain_add_partition(&k_mem_domain_default, &alt_part),
-		0, "failed to add memory partition");
+	int ret = k_mem_domain_add_partition(&k_mem_domain_default, &alt_part);
+
+	zassert_equal(ret, 0, "failed to add memory partition");
+	alt_part_added = true;
 
 	spawn_user(&alt_bool);
 }
@@ -1309,14 +1353,27 @@ ZTEST(userspace_domain_ctx, test_userspace_domain_add_part_context_switch)
  */
 ZTEST(userspace_domain_ctx, test_userspace_domain_remove_part_context_switch)
 {
+	if (alt_part_add_skipped) {
+		ztest_test_skip();
+	}
+
 	/* We added alt_part to the default domain in the previous test,
 	 * remove it, and then try to access again.
 	 */
 	set_fault(K_ERR_CPU_EXCEPTION);
 
-	zassert_equal(
-		k_mem_domain_remove_partition(&k_mem_domain_default, &alt_part),
-		0, "failed to remove memory partition");
+	if (!alt_part_added) {
+		/* The matching add test skipped (default domain full), so
+		 * alt_part was never added and there is nothing to remove.
+		 */
+		clear_fault();
+		ztest_test_skip();
+	}
+
+	int ret = k_mem_domain_remove_partition(&k_mem_domain_default, &alt_part);
+
+	zassert_equal(ret, 0, "failed to remove memory partition");
+	alt_part_added = false;
 
 	spawn_user(&alt_bool);
 }
@@ -1561,6 +1618,43 @@ ZTEST_USER(userspace, test_userspace_syscall_context)
 {
 	check_syscall_context();
 }
+
+#if defined(CONFIG_RISCV)
+void z_impl_exception_in_syscall(void)
+{
+	__asm__ volatile("unimp");
+}
+
+static inline void z_vrfy_exception_in_syscall(void)
+{
+	z_impl_exception_in_syscall();
+}
+#include <zephyr/syscalls/exception_in_syscall_mrsh.c>
+
+/**
+ * @brief Verify the reason of a CPU exception raised in a system call.
+ *
+ * @ingroup kernel_memprotect_tests
+ *
+ * @details
+ * A fault taken while the kernel handles a system call runs on the
+ * privileged stack of the calling thread. It must be reported as a CPU
+ * exception, not mistaken for an overflow of that stack.
+ *
+ * Test steps:
+ * - Invoke a test system call whose implementation executes an illegal
+ *   instruction.
+ *
+ * Expected result:
+ * - The fault arrives as K_ERR_CPU_EXCEPTION.
+ */
+ZTEST_USER(userspace, test_userspace_syscall_exception)
+{
+	set_fault(K_ERR_CPU_EXCEPTION);
+	exception_in_syscall();
+	zassert_unreachable("System call returned after an illegal instruction");
+}
+#endif /* CONFIG_RISCV */
 
 #ifdef CONFIG_THREAD_USERSPACE_LOCAL_DATA
 static void tls_leakage_user_part(void *p1, void *p2, void *p3)

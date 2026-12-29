@@ -17,12 +17,11 @@
 #include "memory.h"
 
 /* User available SRAM memory segments */
-appcpu_iram_end = USER_IRAM_END - APPCPU_DRAM_SIZE;
-appcpu_iram_org = appcpu_iram_end - APPCPU_IRAM_SIZE;
-appcpu_iram_len = APPCPU_IRAM_SIZE;
+appcpu_iram_org = APPCPU_IRAM_START;
+appcpu_iram_len = APPCPU_IRAM_END - APPCPU_IRAM_START;
 
-appcpu_dram_org = APPCPU_DRAM_ORG;
-appcpu_dram_len = APPCPU_DRAM_SIZE;
+appcpu_dram_org = APPCPU_DRAM_START;
+appcpu_dram_len = APPCPU_DRAM_END - APPCPU_DRAM_START;
 
 /* Aliases */
 #define ROMABLE_REGION   FLASH
@@ -387,6 +386,21 @@ SECTIONS
   #include <zephyr/linker/common-rom/common-rom-debug.ld>
   #include <zephyr/linker/common-rom/common-rom-misc.ld>
   #include <zephyr/linker/thread-local-storage.ld>
+
+#ifdef CONFIG_GEN_ISR_TABLES
+  /*
+   * RODATA_REGION is DRAM in this image. The generic .intList snippet, placed
+   * with GROUP_ROM_LINK_IN, would land in DRAM in the pre-link image and move
+   * .dram0.noinit and .dram0.bss, so the ISR table generated from that image
+   * would hold stale addresses of BSS objects. Define it first, in IDT_LIST.
+   */
+#pragma push_macro("GROUP_ROM_LINK_IN")
+#undef GROUP_ROM_LINK_IN
+#define GROUP_ROM_LINK_IN(vregion, lregion) > vregion AT > lregion
+#include <zephyr/linker/intlist.ld>
+#pragma pop_macro("GROUP_ROM_LINK_IN")
+#endif
+
   #include <snippets-sections.ld>
 
   /* Create an explicit section at the end of all the data that shall be mapped into drom.
@@ -399,6 +413,7 @@ SECTIONS
 
   .dram0.end :
   {
+    . = ALIGN(4);
     __data_end = ABSOLUTE(.);
     _data_end = ABSOLUTE(.);
   } GROUP_DATA_LINK_IN(RAMABLE_REGION, ROMABLE_REGION)

@@ -52,10 +52,19 @@ struct dma_mcux_edma_config {
 	uint8_t dmamux_reg_offset;
 	int dma_requests;
 	int dma_channels; /* number of channels */
+	bool no_error_irq;
 #if DMA_MCUX_HAS_CHANNEL_GAP
 	uint32_t channel_gap[2];
 #endif
+#if defined(CONFIG_DMA_MCUX_EDMA)
+	/* nxp,channel-priorities: <channel priority> pairs, NULL if absent */
+	const uint8_t *channel_priorities;
+	size_t channel_priorities_len; /* number of cells, two for each pair */
+	bool channel_preemption;
+#endif
 	struct reset_dt_spec reset;
+	/* From nxp,no-halt-on-error: do not halt the eDMA on a channel error */
+	bool no_halt_on_error;
 	void (*irq_config_func)(const struct device *dev);
 	edma_tcd_t (*tcdpool)[CONFIG_DMA_TCD_QUEUE_SIZE];
 };
@@ -80,6 +89,8 @@ struct dma_mcux_channel_transfer_edma_settings {
 	/* Length of that block and where its memory side starts. */
 	uint32_t split_size;
 	uintptr_t split_start;
+	/* TCD currently loaded in hardware, used to count completed cyclic TCDs. */
+	uint8_t active_tcd;
 };
 
 /* CITER/BITER without channel linking. */
@@ -172,6 +183,17 @@ struct dma_mcux_edma_data {
 				   EDMA_TCD_TYPE((void *)DEV_BASE(dev)))
 #endif
 
+/* Hardware request enable (ERQ) of a channel */
+#if defined(CONFIG_DMA_MCUX_EDMA)
+#define EDMA_HW_REQUEST_ENABLED(dev, ch) ((DEV_BASE(dev)->ERQ & BIT(ch)) != 0U)
+#elif defined(CONFIG_DMA_MCUX_EDMA_V3)
+#define EDMA_HW_REQUEST_ENABLED(dev, ch)                                                           \
+	((DEV_BASE(dev)->CH[ch].CH_CSR & DMA_CH_CSR_ERQ_MASK) != 0U)
+#elif defined(CONFIG_DMA_MCUX_EDMA_V4)
+#define EDMA_HW_REQUEST_ENABLED(dev, ch)                                                           \
+	((EDMA_CHANNEL_BASE((void *)DEV_BASE(dev), ch)->CH_CSR & DMA_CH_CSR_ERQ_MASK) != 0U)
+#endif
+
 #if defined(FSL_FEATURE_MEMORY_HAS_ADDRESS_OFFSET) && FSL_FEATURE_MEMORY_HAS_ADDRESS_OFFSET
 #define EDMA_MMAP_ADDR(addr) MEMORY_ConvertMemoryMapAddress(addr, kMEMORY_Local2DMA)
 #else
@@ -205,6 +227,136 @@ static ALWAYS_INLINE uint32_t dma_mcux_edma_remove_channel_gap(const struct devi
 #define dma_mcux_edma_remove_channel_gap(dev, channel) channel
 #endif /* DMA_MCUX_HAS_CHANNEL_GAP */
 
+#if defined(CONFIG_DMA_MCUX_EDMA)
+/*
+ * The eDMA arbitrates the channels in groups. A group has one channel for
+ * each value of DCHPRIn[CHPRI], and the priorities in a group must be unique,
+ * otherwise the eDMA reports a channel priority error (i.MX RT1170 RM rev. 5,
+ * 6.5.5.2 and 6.5.5.18). FSL_FEATURE_EDMA_CHANNEL_GROUP_COUNT is not used: it
+ * is 1 on parts that have two groups.
+ */
+#define EDMA_PRIORITY_COUNT          (DMA_DCHPRI0_CHPRI_MASK + 1U)
+#define EDMA_PRIORITY_GROUP(channel) ((channel) / EDMA_PRIORITY_COUNT)
+
+/**
+ * @brief Find conflicting entries in nxp,channel-priorities.
+ *
+ * The build checks the range of each value. A pairwise compare is not
+ * possible with the devicetree macros, so it is done here.
+ *
+ * @param config Driver configuration.
+ *
+ * @retval 0 if the list is valid.
+ * @retval -EINVAL if a channel occurs two times, or if two channels of the
+ *         same group request the same priority.
+ */
+static int dma_mcux_edma_check_priorities(const struct dma_mcux_edma_config *config)
+{
+	const uint8_t *pairs = config->channel_priorities;
+
+	for (size_t i = 0; i < config->channel_priorities_len; i += 2) {
+		for (size_t j = i + 2; j < config->channel_priorities_len; j += 2) {
+			bool same_channel = pairs[i] == pairs[j];
+			bool same_group =
+				EDMA_PRIORITY_GROUP(pairs[i]) == EDMA_PRIORITY_GROUP(pairs[j]);
+			bool same_priority = pairs[i + 1] == pairs[j + 1];
+
+			if (same_channel || (same_group && same_priority)) {
+				LOG_ERR("nxp,channel-priorities: <%u %u> conflicts with <%u %u>",
+					pairs[i], pairs[i + 1], pairs[j], pairs[j + 1]);
+				return -EINVAL;
+			}
+		}
+	}
+
+	return 0;
+}
+
+/**
+ * @brief Give a priority to a channel in the priority table.
+ *
+ * The channel of the same group that has this priority gets the old priority
+ * of the channel, so that the priorities in the group stay unique.
+ *
+ * @param chpri Priority table, one entry for each channel.
+ * @param dma_channels Number of channels in the table.
+ * @param channel Channel that gets the priority.
+ * @param priority Requested priority.
+ */
+static void dma_mcux_edma_swap_priority(uint8_t *chpri, uint32_t dma_channels, uint32_t channel,
+					uint8_t priority)
+{
+	uint32_t first = EDMA_PRIORITY_GROUP(channel) * EDMA_PRIORITY_COUNT;
+	uint32_t end = MIN(first + EDMA_PRIORITY_COUNT, dma_channels);
+
+	for (uint32_t other = first; other < end; other++) {
+		if (chpri[other] == priority) {
+			chpri[other] = chpri[channel];
+			break;
+		}
+	}
+
+	chpri[channel] = priority;
+}
+
+/**
+ * @brief Apply nxp,channel-priorities and nxp,channel-preemption.
+ *
+ * Without these properties, the registers keep their reset values.
+ * Otherwise the driver writes DCHPRIn of all channels, starting from the
+ * reset priorities, so the result does not depend on an earlier setting.
+ *
+ * @param dev eDMA device.
+ *
+ * @retval 0 on success.
+ * @retval -EINVAL if nxp,channel-priorities has conflicting entries.
+ */
+static int dma_mcux_edma_init_priorities(const struct device *dev)
+{
+	const struct dma_mcux_edma_config *config = DEV_CFG(dev);
+	const uint8_t *pairs = config->channel_priorities;
+	uint8_t chpri[FSL_FEATURE_EDMA_MODULE_CHANNEL];
+	int ret;
+
+	if (config->channel_priorities_len == 0 && !config->channel_preemption) {
+		return 0;
+	}
+
+	ret = dma_mcux_edma_check_priorities(config);
+	if (ret != 0) {
+		return ret;
+	}
+
+	/* DCHPRIn[CHPRI] resets to the channel number in its group (6.5.5.18) */
+	for (uint32_t ch = 0; ch < config->dma_channels; ch++) {
+		chpri[ch] = ch % EDMA_PRIORITY_COUNT;
+	}
+
+	for (size_t i = 0; i < config->channel_priorities_len; i += 2) {
+		dma_mcux_edma_swap_priority(chpri, config->dma_channels, pairs[i], pairs[i + 1]);
+	}
+
+	/*
+	 * Two channels have the same priority for a short time between two
+	 * writes. This does not cause a priority error: the eDMA checks the
+	 * priorities only when a channel requests service (6.4.2), and no
+	 * channel can do that yet, because EDMA_Init() cleared ERQ and no
+	 * channel is started. DPA keeps its reset value 0.
+	 */
+	for (uint32_t ch = 0; ch < config->dma_channels; ch++) {
+		edma_channel_Preemption_config_t prio_config = {
+			.enableChannelPreemption = config->channel_preemption,
+			.enablePreemptAbility = true,
+			.channelPriority = chpri[ch],
+		};
+
+		EDMA_SetChannelPreemptionConfig(DEV_BASE(dev), ch, &prio_config);
+	}
+
+	return 0;
+}
+#endif /* CONFIG_DMA_MCUX_EDMA */
+
 static bool data_size_valid(const size_t data_size)
 {
 	return IS_POWER_OF_TWO(data_size) &&
@@ -217,6 +369,40 @@ static bool data_size_valid(const size_t data_size)
 #define EDMA_SPLIT_INTMAJOR DMA_CSR_INTMAJOR_MASK
 #endif
 
+static uint8_t dma_mcux_edma_completed_tcds(edma_handle_t *handle, struct call_back *data,
+					    uint32_t channel)
+{
+	const uint32_t pool =
+		EDMA_MMAP_ADDR((uint32_t)(uintptr_t)&DEV_CFG(data->dev)->tcdpool[channel][0]);
+	const uint32_t next = EDMA_GetNextTCDAddress(handle);
+	const uint32_t pool_size = CONFIG_DMA_TCD_QUEUE_SIZE * sizeof(edma_tcd_t);
+	const uint8_t queued_tcds =
+		(uint8_t)(CONFIG_DMA_TCD_QUEUE_SIZE - data->transfer_settings.empty_tcds);
+	uint8_t completed_tcds = MIN(queued_tcds, (uint8_t)1U);
+
+	if (next >= pool && next < pool + pool_size && ((next - pool) % sizeof(edma_tcd_t)) == 0U) {
+		const uint8_t next_tcd = (next - pool) / sizeof(edma_tcd_t);
+		const uint8_t active_tcd =
+			(next_tcd + CONFIG_DMA_TCD_QUEUE_SIZE - 1U) % CONFIG_DMA_TCD_QUEUE_SIZE;
+
+		completed_tcds = (active_tcd + CONFIG_DMA_TCD_QUEUE_SIZE -
+				  data->transfer_settings.active_tcd) %
+				 CONFIG_DMA_TCD_QUEUE_SIZE;
+		if (completed_tcds == 0U) {
+			/* Stale interrupt, unless a full ring ran out: DREQ then cleared ERQ */
+			if (queued_tcds == CONFIG_DMA_TCD_QUEUE_SIZE &&
+			    !EDMA_HW_REQUEST_ENABLED(data->dev, handle->channel)) {
+				completed_tcds = queued_tcds;
+			}
+		} else {
+			completed_tcds = MIN(completed_tcds, queued_tcds);
+		}
+		data->transfer_settings.active_tcd = active_tcd;
+	}
+
+	return completed_tcds;
+}
+
 static void nxp_edma_callback(edma_handle_t *handle, void *param, bool transferDone,
 			      uint32_t tcds)
 {
@@ -225,10 +411,21 @@ static void nxp_edma_callback(edma_handle_t *handle, void *param, bool transferD
 	uint32_t channel = dma_mcux_edma_remove_channel_gap(data->dev, handle->channel);
 
 	if (data->transfer_settings.cyclic) {
-		data->transfer_settings.empty_tcds++;
-		/*In loop mode, DMA is always busy*/
+		const uint8_t completed_tcds = dma_mcux_edma_completed_tcds(handle, data, channel);
+
+		if (completed_tcds == 0U) {
+			LOG_DBG("cyclic interrupt without a completed TCD");
+			return;
+		}
+
+		data->transfer_settings.empty_tcds += completed_tcds;
+		/* In loop mode, DMA is always busy. */
 		data->busy = true;
 		ret = DMA_STATUS_COMPLETE;
+		for (uint8_t i = 0U; i < completed_tcds; i++) {
+			data->dma_callback(data->dev, data->user_data, channel, ret);
+		}
+		return;
 	} else if (transferDone) {
 		/* DMA is no longer busy when there are no remaining TCDs to transfer */
 		data->busy = (handle->tcdPool != NULL) && (handle->tcdUsed > 0);
@@ -250,9 +447,9 @@ static void dma_mcux_edma_irq_handler(const struct device *dev, uint32_t channel
 		LOG_DBG("IRQ DONE");
 	}
 
-#if DT_INST_PROP(0, no_error_irq)
+#if DT_ANY_INST_HAS_BOOL_STATUS_OKAY(no_error_irq)
 	/* Channel shares the same irq for error and transfer complete */
-	else if (flag & kEDMA_ErrorFlag) {
+	else if (DEV_CFG(dev)->no_error_irq && ((flag & kEDMA_ErrorFlag) != 0U)) {
 		EDMA_ClearChannelStatusFlags(DEV_BASE(dev), channel, 0xFFFFFFFF);
 		EDMA_AbortTransfer(DEV_EDMA_HANDLE(dev, channel));
 		DEV_CHANNEL_DATA(dev, channel)->busy = false;
@@ -261,7 +458,7 @@ static void dma_mcux_edma_irq_handler(const struct device *dev, uint32_t channel
 #endif
 }
 
-#if !DT_INST_PROP(0, no_error_irq)
+#if !DT_ALL_INST_HAS_BOOL_STATUS_OKAY(no_error_irq)
 static void dma_mcux_edma_error_irq_handler(const struct device *dev)
 {
 	int i = 0;
@@ -376,6 +573,7 @@ static int dma_mcux_edma_configure_sg_loop(const struct device *dev,
 	/* Loop SG mode */
 	data->transfer_settings.write_idx = 0;
 	data->transfer_settings.empty_tcds = CONFIG_DMA_TCD_QUEUE_SIZE;
+	data->transfer_settings.active_tcd = 0U;
 
 	EDMA_PrepareTransfer(
 		&data->transferConfig, (void *)(uintptr_t)block_config->source_address,
@@ -1281,10 +1479,23 @@ static int dma_mcux_edma_init(const struct device *dev)
 #endif
 
 	EDMA_GetDefaultConfig(&userConfig);
+	/*
+	 * The HAL default enables halt-on-error: an error on any channel then
+	 * halts the service of all channels until software clears HALT.
+	 */
+	if (config->no_halt_on_error) {
+		userConfig.enableHaltOnError = false;
+	}
 	EDMA_Init(DEV_BASE(dev), &userConfig);
 #ifdef CONFIG_DMA_MCUX_EDMA_V3
 	/* Channel linking available and will be controlled by each channel's link settings */
 	EDMA_EnableAllChannelLink(DEV_BASE(dev), true);
+#endif
+#if defined(CONFIG_DMA_MCUX_EDMA)
+	ret = dma_mcux_edma_init_priorities(dev);
+	if (ret != 0) {
+		return ret;
+	}
 #endif
 	config->irq_config_func(dev);
 	data->dma_ctx.magic = DMA_MAGIC;
@@ -1294,11 +1505,10 @@ static int dma_mcux_edma_init(const struct device *dev)
 }
 
 /* The shared error interrupt (if have) must be declared as the last element in devicetree */
-#if !DT_INST_PROP(0, no_error_irq)
-#define NUM_IRQS_WITHOUT_ERROR_IRQ(n)	UTIL_DEC(DT_NUM_IRQS(DT_DRV_INST(n)))
-#else
-#define NUM_IRQS_WITHOUT_ERROR_IRQ(n)	DT_NUM_IRQS(DT_DRV_INST(n))
-#endif
+#define NUM_IRQS_WITHOUT_ERROR_IRQ(n)					\
+	COND_CODE_1(DT_INST_PROP(n, no_error_irq),				\
+		    (DT_NUM_IRQS(DT_DRV_INST(n))),			\
+		    (UTIL_DEC(DT_NUM_IRQS(DT_DRV_INST(n)))))
 
 #define IRQ_CONFIG(n, idx, fn)							\
 	{									\
@@ -1362,6 +1572,45 @@ static int dma_mcux_edma_init(const struct device *dev)
 #define DMA_MCUX_EDMA_CHANNEL_GAP(n)
 #endif
 
+#define DMA_MCUX_EDMA_HAS_PRIORITIES(n)						\
+	(DT_INST_NODE_HAS_PROP(n, nxp_channel_priorities) ||			\
+	 DT_INST_PROP(n, nxp_channel_preemption))
+
+#if defined(CONFIG_DMA_MCUX_EDMA)
+/* Even cells of nxp,channel-priorities are channels, odd cells are priorities */
+#define DMA_MCUX_EDMA_PRIORITY_CELL_CHECK(node_id, prop, idx)			\
+	BUILD_ASSERT((idx) % 2 != 0 ||						\
+		     DT_PROP_BY_IDX(node_id, prop, idx) < DT_PROP(node_id, dma_channels), \
+		     "nxp,channel-priorities: channel out of range");		\
+	BUILD_ASSERT((idx) % 2 == 0 ||						\
+		     DT_PROP_BY_IDX(node_id, prop, idx) < EDMA_PRIORITY_COUNT,	\
+		     "nxp,channel-priorities: priority out of range");
+
+#define DMA_MCUX_EDMA_PRIORITIES_DEFINE(n)					\
+	BUILD_ASSERT(DT_INST_PROP_LEN_OR(n, nxp_channel_priorities, 0) % 2 == 0, \
+		     "nxp,channel-priorities needs <channel priority> pairs");	\
+	BUILD_ASSERT(!DMA_MCUX_EDMA_HAS_PRIORITIES(n) ||			\
+		     DT_INST_PROP(n, dma_channels) <= FSL_FEATURE_EDMA_MODULE_CHANNEL, \
+		     "dma-channels is larger than the eDMA channel count");	\
+	IF_ENABLED(DT_INST_NODE_HAS_PROP(n, nxp_channel_priorities), (		\
+		DT_INST_FOREACH_PROP_ELEM(n, nxp_channel_priorities,		\
+					  DMA_MCUX_EDMA_PRIORITY_CELL_CHECK)	\
+		static const uint8_t dma_channel_priorities_##n[] =		\
+			DT_INST_PROP(n, nxp_channel_priorities);))
+
+#define DMA_MCUX_EDMA_PRIORITIES_INIT(n)					\
+	.channel_priorities = COND_CODE_1(					\
+		DT_INST_NODE_HAS_PROP(n, nxp_channel_priorities),		\
+		(dma_channel_priorities_##n), (NULL)),				\
+	.channel_priorities_len = DT_INST_PROP_LEN_OR(n, nxp_channel_priorities, 0), \
+	.channel_preemption = DT_INST_PROP(n, nxp_channel_preemption),
+#else
+#define DMA_MCUX_EDMA_PRIORITIES_DEFINE(n)					\
+	BUILD_ASSERT(!DMA_MCUX_EDMA_HAS_PRIORITIES(n),				\
+		     "nxp,channel-priorities and nxp,channel-preemption need nxp,version = <2>");
+#define DMA_MCUX_EDMA_PRIORITIES_INIT(n)
+#endif /* CONFIG_DMA_MCUX_EDMA */
+
 #if defined(FSL_FEATURE_SOC_DMAMUX_COUNT) && FSL_FEATURE_SOC_DMAMUX_COUNT
 #define DMA_MCUX_EDMA_MUX(idx, n)						\
 	(DMAMUX_Type *)DT_INST_REG_ADDR_BY_IDX(n, UTIL_INC(idx))
@@ -1408,8 +1657,19 @@ static int dma_mcux_edma_init(const struct device *dev)
 /*
  * define the dma
  */
+/* nxp,no-halt-on-error is supported on eDMA v2 only (CR[HOE]): the tested version */
+#if defined(CONFIG_DMA_MCUX_EDMA)
+#define DMA_MCUX_EDMA_NO_HALT_CHECK(n)
+#else
+#define DMA_MCUX_EDMA_NO_HALT_CHECK(n)						\
+	BUILD_ASSERT(!DT_INST_PROP(n, nxp_no_halt_on_error),			\
+		     "nxp,no-halt-on-error needs nxp,version = <2>");
+#endif
+
 #define DMA_INIT(n)								\
 	DMAMUX_BASE_INIT_DEFINE(n)						\
+	DMA_MCUX_EDMA_NO_HALT_CHECK(n)						\
+	DMA_MCUX_EDMA_PRIORITIES_DEFINE(n)					\
 	static void dma_imx_config_func_##n(const struct device *dev);		\
 	static __aligned(DMA_TCD_ALIGN_SIZE) EDMA_TCDPOOL_CACHE_ATTR edma_tcd_t	\
 	dma_tcdpool##n[DT_INST_PROP(n, dma_channels)][CONFIG_DMA_TCD_QUEUE_SIZE];\
@@ -1423,11 +1683,14 @@ static int dma_mcux_edma_init(const struct device *dev)
 		DMAMUX_BASE_INIT(n)						\
 		.dma_requests = DT_INST_PROP(n, dma_requests),			\
 		.dma_channels = DT_INST_PROP(n, dma_channels),			\
+		.no_error_irq = DT_INST_PROP(n, no_error_irq),			\
 		CHANNELS_PER_MUX(n)						\
 		.irq_config_func = dma_imx_config_func_##n,			\
 		.dmamux_reg_offset = DT_INST_PROP(n, dmamux_reg_offset),	\
 		DMA_MCUX_EDMA_CHANNEL_GAP(n)					\
+		DMA_MCUX_EDMA_PRIORITIES_INIT(n)				\
 		.reset = RESET_DT_SPEC_INST_GET_OR(n, {0}),			\
+		.no_halt_on_error = DT_INST_PROP(n, nxp_no_halt_on_error),	\
 		.tcdpool = dma_tcdpool##n,					\
 	};									\
 										\

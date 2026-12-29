@@ -35,6 +35,10 @@ LOG_MODULE_REGISTER(modem_cellular, CONFIG_MODEM_LOG_LEVEL);
 #define MODEM_CELLULAR_PERIODIC_SCRIPT_TIMEOUT \
 	K_MSEC(CONFIG_MODEM_CELLULAR_PERIODIC_SCRIPT_MS)
 
+/* Retry delay while waiting for a running chat script to complete */
+#define MODEM_CELLULAR_CHAT_BUSY_RETRY_TIMEOUT K_MSEC(100)
+#define MODEM_CELLULAR_STATUS_POLL_TIMEOUT     K_MSEC(100)
+
 /* Magic constants */
 #define CSQ_RSSI_UNKNOWN		     (99)
 #define CESQ_RSRP_UNKNOWN		     (255)
@@ -63,6 +67,8 @@ static void modem_cellular_delegate_event_ptr(struct modem_cellular_data *data,
 
 static void modem_cellular_event_handler(struct modem_cellular_data *data,
 					 enum modem_cellular_event evt);
+
+static void modem_cellular_connect_cmux_power_off(struct modem_cellular_data *data);
 
 static const char *modem_cellular_state_str(enum modem_cellular_state state)
 {
@@ -191,7 +197,7 @@ static bool modem_cellular_apn_change_allowed(enum modem_cellular_state st)
 
 static bool modem_cellular_has_network_script(const struct modem_cellular_config *config)
 {
-	return config->vendor->scripts.network != NULL;
+	return config->vendor->common->scripts.network != NULL;
 }
 
 void modem_cellular_emit_event(struct modem_cellular_data *data,
@@ -286,25 +292,30 @@ static bool modem_cellular_gpio_is_enabled(const struct gpio_dt_spec *gpio)
 	return gpio->port != NULL;
 }
 
-static bool modem_cellular_modem_is_powered(const struct modem_cellular_config *config)
+/* Modem power as reported by the status GPIO */
+enum modem_cellular_power_status {
+	/* No status GPIO, or it could not be read: act as without one */
+	MODEM_CELLULAR_POWER_STATUS_UNKNOWN,
+	MODEM_CELLULAR_POWER_STATUS_OFF,
+	MODEM_CELLULAR_POWER_STATUS_ON,
+};
+
+static enum modem_cellular_power_status
+modem_cellular_get_power_status(const struct modem_cellular_config *config)
 {
 	int ret;
 
-	/* A status GPIO reads asserted while the modem is already powered on, e.g.
-	 * after an MCU-only reset that left the modem running. Without a status GPIO,
-	 * report the modem as off so the normal power-on path runs unchanged.
-	 */
 	if (!modem_cellular_gpio_is_enabled(&config->status_gpio)) {
-		return false;
+		return MODEM_CELLULAR_POWER_STATUS_UNKNOWN;
 	}
 
 	ret = gpio_pin_get_dt(&config->status_gpio);
 	if (ret < 0) {
 		LOG_WRN("Failed to read modem status GPIO (%d)", ret);
-		return false;
+		return MODEM_CELLULAR_POWER_STATUS_UNKNOWN;
 	}
 
-	return ret == 1;
+	return ret == 1 ? MODEM_CELLULAR_POWER_STATUS_ON : MODEM_CELLULAR_POWER_STATUS_OFF;
 }
 
 static bool modem_cellular_needs_apn(const struct modem_cellular_data *data)
@@ -581,24 +592,74 @@ void modem_cellular_chat_on_imsi(struct modem_chat *chat, char **argv, uint16_t 
 	modem_cellular_emit_modem_info(data, CELLULAR_MODEM_INFO_SIM_IMSI);
 }
 
+static bool modem_cellular_status_is_registered(enum cellular_registration_status status)
+{
+	return (status == CELLULAR_REGISTRATION_REGISTERED_HOME) ||
+	       (status == CELLULAR_REGISTRATION_REGISTERED_ROAMING);
+}
+
 static bool modem_cellular_is_registered(struct modem_cellular_data *data)
 {
-	return (data->registration_status_gsm == CELLULAR_REGISTRATION_REGISTERED_HOME) ||
-		(data->registration_status_gsm == CELLULAR_REGISTRATION_REGISTERED_ROAMING) ||
-		(data->registration_status_gprs == CELLULAR_REGISTRATION_REGISTERED_HOME) ||
-		(data->registration_status_gprs == CELLULAR_REGISTRATION_REGISTERED_ROAMING) ||
-		(data->registration_status_lte == CELLULAR_REGISTRATION_REGISTERED_HOME) ||
-		(data->registration_status_lte == CELLULAR_REGISTRATION_REGISTERED_ROAMING) ||
-		(data->registration_status_5g == CELLULAR_REGISTRATION_REGISTERED_HOME) ||
-		(data->registration_status_5g == CELLULAR_REGISTRATION_REGISTERED_ROAMING);
+	return modem_cellular_status_is_registered(data->registration_status_gsm) ||
+	       modem_cellular_status_is_registered(data->registration_status_gprs) ||
+	       modem_cellular_status_is_registered(data->registration_status_lte) ||
+	       modem_cellular_status_is_registered(data->registration_status_5g);
+}
+
+/* Whether a data call can be made: registered, or with the data context active per +CGEV */
+static bool modem_cellular_is_attached(struct modem_cellular_data *data)
+{
+	return modem_cellular_is_registered(data) || data->pdn_active;
+}
+
+/*
+ * The registration event carries no access technology, so it reports one status for
+ * all of them: a registered one (home before roaming), otherwise the first status other
+ * than NOT_REGISTERED from the newest technology on. A technology the vendor never reads
+ * keeps NOT_REGISTERED, so that is reported only when every technology has it.
+ */
+static enum cellular_registration_status
+modem_cellular_registration_status(const struct modem_cellular_data *data)
+{
+	const enum cellular_registration_status statuses[] = {
+		data->registration_status_5g,
+		data->registration_status_lte,
+		data->registration_status_gprs,
+		data->registration_status_gsm,
+	};
+	enum cellular_registration_status status = CELLULAR_REGISTRATION_NOT_REGISTERED;
+
+	ARRAY_FOR_EACH(statuses, i) {
+		if (statuses[i] == CELLULAR_REGISTRATION_REGISTERED_HOME) {
+			return statuses[i];
+		}
+		if ((status == CELLULAR_REGISTRATION_NOT_REGISTERED) ||
+		    ((statuses[i] == CELLULAR_REGISTRATION_REGISTERED_ROAMING) &&
+		     (status != CELLULAR_REGISTRATION_REGISTERED_ROAMING))) {
+			status = statuses[i];
+		}
+	}
+
+	return status;
 }
 
 static void modem_cellular_clear_registration_status(struct modem_cellular_data *data)
 {
+	enum cellular_registration_status reported = modem_cellular_registration_status(data);
+
 	data->registration_status_gsm = CELLULAR_REGISTRATION_NOT_REGISTERED;
 	data->registration_status_gprs = CELLULAR_REGISTRATION_NOT_REGISTERED;
 	data->registration_status_lte = CELLULAR_REGISTRATION_NOT_REGISTERED;
 	data->registration_status_5g = CELLULAR_REGISTRATION_NOT_REGISTERED;
+	data->pdn_active = false;
+
+	/* The serving cell went with the registration; drop it before subscribers hear */
+	modem_cellular_invalidate_network_status(data);
+
+	/* Only changes are reported, so a later +C*REG answer of 0 would not report this */
+	if (reported != CELLULAR_REGISTRATION_NOT_REGISTERED) {
+		modem_cellular_emit_reg_state(data, CELLULAR_REGISTRATION_NOT_REGISTERED);
+	}
 }
 
 #if defined(CONFIG_MODEM_CELLULAR_STATS)
@@ -631,6 +692,9 @@ void modem_cellular_chat_on_cxreg(struct modem_chat *chat, char **argv, uint16_t
 	struct modem_cellular_data *data = (struct modem_cellular_data *)user_data;
 	enum cellular_registration_status registration_status = CELLULAR_REGISTRATION_UNKNOWN;
 	enum cellular_registration_status registration_prev;
+	enum cellular_registration_status reported_prev;
+	enum cellular_registration_status reported;
+	bool packet_domain = true;
 	uint8_t num_args;
 	uint8_t base;
 
@@ -661,8 +725,11 @@ void modem_cellular_chat_on_cxreg(struct modem_chat *chat, char **argv, uint16_t
 
 	IF_ENABLED(CONFIG_MODEM_CELLULAR_STATS,
 		   (const bool was_registered = modem_cellular_is_registered(data)));
+	reported_prev = modem_cellular_registration_status(data);
 
 	if (strcmp(argv[0], "+CREG: ") == 0) {
+		/* Circuit-switched, so its status says nothing about the data context */
+		packet_domain = false;
 		registration_prev = data->registration_status_gsm;
 		data->registration_status_gsm = registration_status;
 	} else if (strcmp(argv[0], "+CGREG: ") == 0) {
@@ -680,6 +747,14 @@ void modem_cellular_chat_on_cxreg(struct modem_chat *chat, char **argv, uint16_t
 		   (modem_cellular_stats_on_reg_transition(data, was_registered,
 							   modem_cellular_is_registered(data))));
 
+	/* Losing packet-domain registration loses the context, unless it was never reported.
+	 * This holds even while another RAT, such as circuit-switched +CREG, stays registered.
+	 */
+	if (packet_domain && modem_cellular_status_is_registered(registration_prev) &&
+	    !modem_cellular_status_is_registered(registration_status)) {
+		data->pdn_active = false;
+	}
+
 	if (modem_cellular_is_registered(data)) {
 		/* Drop any cached serving cell on a registration change; it is stale
 		 * until the next periodic poll, so get_network_status() reports no
@@ -691,7 +766,10 @@ void modem_cellular_chat_on_cxreg(struct modem_chat *chat, char **argv, uint16_t
 
 		modem_cellular_delegate_event(data, MODEM_CELLULAR_EVENT_REGISTERED);
 	} else {
-		modem_cellular_delegate_event(data, MODEM_CELLULAR_EVENT_DEREGISTERED);
+		/* A context that alone counted as registration keeps the data call up */
+		if (!modem_cellular_is_attached(data)) {
+			modem_cellular_delegate_event(data, MODEM_CELLULAR_EVENT_DEREGISTERED);
+		}
 		/* On deregistration report the status, as periodic network status AT
 		 * commands are not guaranteed to respond normally.
 		 */
@@ -704,16 +782,58 @@ void modem_cellular_chat_on_cxreg(struct modem_chat *chat, char **argv, uint16_t
 			modem_cellular_emit_network_status(data, &evt);
 		}
 	}
-	modem_cellular_emit_reg_state(data, registration_status);
+
+	/* Periodic scripts read +C*REG? every few seconds: report changes only */
+	reported = modem_cellular_registration_status(data);
+	if (reported != reported_prev) {
+		modem_cellular_emit_reg_state(data, reported);
+	}
+}
+
+/* Context ID in a +CGEV parameter, or -1 when the parameter is empty or not numeric */
+static int modem_cellular_cgev_parse_cid(const char *param)
+{
+	char *end;
+	long cid = strtol(param, &end, 10);
+
+	return ((end == param) || (cid < 0)) ? -1 : (int)cid;
+}
+
+/* Context ID of a +CGEV ACT or DEACT event, or -1 when the event does not carry one */
+static int modem_cellular_cgev_cid(char **argv, uint16_t argc)
+{
+	/* The last word of the event is <cid>, <p_cid> or <PDP_type> */
+	const char *param = strrchr(argv[1], ' ');
+
+	if (param == NULL) {
+		return -1;
+	}
+	param++;
+
+	if ((*param < '0') || (*param > '9')) {
+		/* DEACT <PDP_type>, <PDP_addr>, [<cid>], the <cid> only given if known to the MT */
+		return (argc > 3) ? modem_cellular_cgev_parse_cid(argv[3]) : -1;
+	}
+	if (strstr(argv[1], "PDN") != NULL) {
+		/* PDN ACT <cid> or PDN DEACT <cid> */
+		return modem_cellular_cgev_parse_cid(param);
+	}
+	/* ACT <p_cid>, <cid>, <event_type> or DEACT <p_cid>, <cid>, <event_type> */
+	return (argc > 2) ? modem_cellular_cgev_parse_cid(argv[2]) : -1;
 }
 
 void modem_cellular_chat_on_cgev(struct modem_chat *chat, char **argv, uint16_t argc,
 				 void *user_data)
 {
 	struct modem_cellular_data *data = (struct modem_cellular_data *)user_data;
+	const struct modem_cellular_config *config = data->dev->config;
+	/* The modem dials the default context itself, otherwise the driver dials its own */
+	const int data_cid =
+		config->use_default_pdp_context ? 0 : CONFIG_MODEM_CELLULAR_PDP_CONTEXT_ID;
 	bool connected;
+	int cid;
 
-	if (strcmp(argv[0], "+CGEV: ") != 0) {
+	if ((argc < 2) || (strcmp(argv[0], "+CGEV: ") != 0)) {
 		return;
 	}
 	/* See 3GPP TS 27.007 for +CGEV syntax
@@ -735,28 +855,59 @@ void modem_cellular_chat_on_cgev(struct modem_chat *chat, char **argv, uint16_t 
 	 * +CGEV: ME DEACT <p_cid>, <cid>, <event_type>
 	 */
 
-	if (strstr(argv[0], " ACT")) {
-		connected = true;
-	} else if ((strstr(argv[0], "DETACH")) ||
-		   (strstr(argv[0], "DEACT"))) {
+	/* argv[0] is the match, the event up to the first ',' follows in argv[1] */
+	if (strstr(argv[1], "DETACH") != NULL) {
+		const enum cellular_registration_status reported_prev =
+			modem_cellular_registration_status(data);
+		enum cellular_registration_status reported;
+
+		IF_ENABLED(CONFIG_MODEM_CELLULAR_STATS,
+			   (const bool was_registered = modem_cellular_is_registered(data)));
+
+		/* Detaching from the packet domain ends every context and its registration,
+		 * leaving only circuit-switched +CREG.
+		 */
+		data->registration_status_gprs = CELLULAR_REGISTRATION_NOT_REGISTERED;
+		data->registration_status_lte = CELLULAR_REGISTRATION_NOT_REGISTERED;
+		data->registration_status_5g = CELLULAR_REGISTRATION_NOT_REGISTERED;
+		IF_ENABLED(CONFIG_MODEM_CELLULAR_STATS,
+			   (modem_cellular_stats_on_reg_transition(
+				   data, was_registered, modem_cellular_is_registered(data))));
+
+		/* The serving cell went with the packet-domain registration */
+		modem_cellular_invalidate_network_status(data);
+
+		/* A later +C*REG answer of 0 finds the status unchanged, so report it here */
+		reported = modem_cellular_registration_status(data);
+		if (reported != reported_prev) {
+			modem_cellular_emit_reg_state(data, reported);
+		}
 		connected = false;
+	} else if ((strstr(argv[1], " ACT") != NULL) || (strstr(argv[1], "DEACT") != NULL)) {
+		cid = modem_cellular_cgev_cid(argv, argc);
+		/* Events for other contexts do not affect the data call. An event without a
+		 * <cid> may be for the data call, so it is assumed to be.
+		 */
+		if ((cid >= 0) && (cid != data_cid)) {
+			return;
+		}
+		connected = (strstr(argv[1], " ACT") != NULL);
 	} else {
 		return;
 	}
 
-	/* Only notify the event if the registration status does not
-	 * match what our state machine expects.
-	 * For example, we might stay registered while losing the PDN connection, and it
-	 * might be resumed later without deregistering first.
+	/* Retained, as the states that ignore the events below still need it on leaving */
+	data->pdn_active = connected;
+
+	/* We might stay registered while losing the PDN connection, so a disconnect is
+	 * always reported. It cannot be gated on the registration status, which is never
+	 * set when a PDN activation alone counted as registration. States without a data
+	 * call ignore it.
 	 */
-	if (modem_cellular_is_registered(data)) {
-		if (!connected) {
-			modem_cellular_delegate_event(data, MODEM_CELLULAR_EVENT_DEREGISTERED);
-		}
-	} else {
-		if (connected) {
-			modem_cellular_delegate_event(data, MODEM_CELLULAR_EVENT_REGISTERED);
-		}
+	if (!connected) {
+		modem_cellular_delegate_event(data, MODEM_CELLULAR_EVENT_DEREGISTERED);
+	} else if (!modem_cellular_is_registered(data)) {
+		modem_cellular_delegate_event(data, MODEM_CELLULAR_EVENT_REGISTERED);
 	}
 }
 
@@ -924,7 +1075,7 @@ static void modem_cellular_delegate_event_ptr(struct modem_cellular_data *data,
 static void modem_cellular_delegate_event(struct modem_cellular_data *data,
 					  enum modem_cellular_event evt)
 {
-	return modem_cellular_delegate_event_ptr(data, evt, NULL);
+	modem_cellular_delegate_event_ptr(data, evt, NULL);
 }
 
 static void modem_cellular_begin_power_off_pulse(struct modem_cellular_data *data)
@@ -933,7 +1084,8 @@ static void modem_cellular_begin_power_off_pulse(struct modem_cellular_data *dat
 
 	modem_pipe_close_async(data->uart_pipe);
 
-	if (modem_cellular_gpio_is_enabled(&config->power_gpio)) {
+	if (modem_cellular_gpio_is_enabled(&config->power_gpio) &&
+	    modem_cellular_get_power_status(config) != MODEM_CELLULAR_POWER_STATUS_OFF) {
 		modem_cellular_enter_state(data, MODEM_CELLULAR_STATE_POWER_OFF_PULSE);
 	} else {
 		modem_cellular_enter_state(data, MODEM_CELLULAR_STATE_IDLE);
@@ -947,7 +1099,7 @@ static void modem_cellular_begin_shutdown(struct modem_cellular_data *data)
 	/* Shutdown script can only be used if cmd_pipe is available, i.e. we are not in
 	 * some intermediary state without a pipe for commands available
 	 */
-	if (config->vendor->scripts.shutdown != NULL && data->cmd_pipe != NULL) {
+	if (config->vendor->common->scripts.shutdown != NULL && data->cmd_pipe != NULL) {
 		modem_cellular_enter_state(data, MODEM_CELLULAR_STATE_RUN_SHUTDOWN_SCRIPT);
 		return;
 	}
@@ -955,98 +1107,8 @@ static void modem_cellular_begin_shutdown(struct modem_cellular_data *data)
 	modem_cellular_begin_power_off_pulse(data);
 }
 
-static int modem_cellular_on_idle_state_enter(struct modem_cellular_data *data)
-{
-	const struct modem_cellular_config *config = data->dev->config;
-
-	if (modem_cellular_gpio_is_enabled(&config->wake_gpio)) {
-		gpio_pin_set_dt(&config->wake_gpio, 0);
-	}
-
-	if (modem_cellular_gpio_is_enabled(&config->reset_gpio) && config->hold_reset_on_suspend) {
-		gpio_pin_set_dt(&config->reset_gpio, 1);
-	}
-
-	modem_cellular_clear_registration_status(data);
-	modem_cellular_notify_user_pipes_disconnected(data);
-	modem_chat_release(&data->chat);
-	modem_ppp_release(config->ppp);
-	modem_cmux_release(&data->cmux);
-	modem_pipe_close_async(data->uart_pipe);
-	k_sem_give(&data->suspended_sem);
-	modem_cellular_emit_event(data, CELLULAR_EVENT_MODEM_SUSPENDED, NULL);
-	return 0;
-}
-
-static void modem_cellular_idle_event_handler(struct modem_cellular_data *data,
-					      enum modem_cellular_event evt)
-{
-	const struct modem_cellular_config *config = data->dev->config;
-
-	switch (evt) {
-	case MODEM_CELLULAR_EVENT_RESUME:
-		data->power_on_skipped = false;
-
-		if (config->autostarts || config->vendor->force_autostart) {
-			modem_cellular_enter_state(data, MODEM_CELLULAR_STATE_AWAIT_POWER_ON);
-			break;
-		}
-
-		if (modem_cellular_gpio_is_enabled(&config->reset_gpio) &&
-		    config->reset_on_resume) {
-			modem_cellular_enter_state(data, MODEM_CELLULAR_STATE_RESET_PULSE);
-			break;
-		}
-
-		if (modem_cellular_gpio_is_enabled(&config->power_gpio)) {
-			if (!modem_cellular_modem_is_powered(config)) {
-				modem_cellular_enter_state(data,
-							   MODEM_CELLULAR_STATE_POWER_ON_PULSE);
-				break;
-			}
-
-			/* Modem is already powered (e.g. MCU-only reset). Pulsing the power
-			 * key now would toggle a running modem off, so skip it and bring up
-			 * the bus directly; the init script confirms the modem responds.
-			 */
-			data->power_on_skipped = true;
-		}
-
-		if (config->vendor->scripts.set_baudrate != NULL) {
-			modem_cellular_enter_state(data, MODEM_CELLULAR_STATE_SET_BAUDRATE);
-		} else {
-			modem_cellular_enter_state(data, MODEM_CELLULAR_STATE_RUN_INIT_SCRIPT);
-		}
-		break;
-
-	case MODEM_CELLULAR_EVENT_SUSPEND:
-		k_sem_give(&data->suspended_sem);
-		break;
-
-	default:
-		break;
-	}
-}
-
-static int modem_cellular_on_idle_state_leave(struct modem_cellular_data *data)
-{
-	const struct modem_cellular_config *config = data->dev->config;
-
-	k_sem_take(&data->suspended_sem, K_NO_WAIT);
-
-	if (modem_cellular_gpio_is_enabled(&config->reset_gpio) && config->hold_reset_on_suspend) {
-		gpio_pin_set_dt(&config->reset_gpio, 0);
-	}
-
-	if (modem_cellular_gpio_is_enabled(&config->wake_gpio)) {
-		gpio_pin_set_dt(&config->wake_gpio, 1);
-	}
-
-	return 0;
-}
-
 static uint32_t modem_cellular_baudrate_update(struct modem_cellular_data *data,
-						uint32_t desired_baudrate)
+					       uint32_t desired_baudrate)
 {
 	const struct modem_cellular_config *config = data->dev->config;
 	struct uart_config cfg = {0};
@@ -1068,6 +1130,168 @@ static uint32_t modem_cellular_baudrate_update(struct modem_cellular_data *data,
 	return original_baudrate;
 }
 
+static int modem_cellular_on_idle_state_enter(struct modem_cellular_data *data)
+{
+	const struct modem_cellular_config *config = data->dev->config;
+
+	if (modem_cellular_gpio_is_enabled(&config->wake_gpio)) {
+		gpio_pin_set_dt(&config->wake_gpio, 0);
+	}
+
+	if (modem_cellular_gpio_is_enabled(&config->reset_gpio) && config->hold_reset_on_suspend) {
+		gpio_pin_set_dt(&config->reset_gpio, 1);
+	}
+
+	modem_cellular_stop_timer(data);
+	if (!data->restart_in_progress) {
+		data->recovery_count = 0;
+	}
+	/* Modem is powered off, so no CMUX connect attempt is outstanding */
+	data->suspend_pending = false;
+	data->cmux_connect_failed = false;
+	data->cmux_bus_opened = false;
+	modem_cellular_notify_user_pipes_disconnected(data);
+	modem_chat_release(&data->chat);
+	/* After the release, so that no +C*REG or serving cell report races the clear */
+	modem_cellular_clear_registration_status(data);
+	modem_ppp_release(config->ppp);
+	modem_cmux_release(&data->cmux);
+	modem_pipe_close_async(data->uart_pipe);
+	if (!data->restart_in_progress) {
+		k_sem_give(&data->suspended_sem);
+	}
+	modem_cellular_emit_event(data, CELLULAR_EVENT_MODEM_SUSPENDED, NULL);
+
+	if (data->resume_pending) {
+		/* Tagged, so that a SUSPEND queued before it cancels it */
+		modem_cellular_delegate_event_ptr(data, MODEM_CELLULAR_EVENT_RESUME,
+						  &data->resume_pending);
+	}
+
+	return 0;
+}
+
+static void modem_cellular_idle_event_handler(struct modem_cellular_data *data,
+					      enum modem_cellular_event evt)
+{
+	const struct modem_cellular_config *config = data->dev->config;
+	bool restart;
+	bool powered_off;
+
+	switch (evt) {
+	case MODEM_CELLULAR_EVENT_RESUME:
+		data->power_on_skipped = false;
+		data->resume_pending = false;
+		restart = data->restart_requested;
+		/* Back in IDLE after the power-off of a restart */
+		powered_off = data->restart_in_progress && !restart;
+		data->restart_requested = false;
+		data->restart_in_progress = false;
+
+		if (restart && modem_cellular_gpio_is_enabled(&config->power_gpio) &&
+		    modem_cellular_get_power_status(config) == MODEM_CELLULAR_POWER_STATUS_ON) {
+			/* Power it off first, keeping the recovery count through IDLE */
+			data->restart_in_progress = true;
+			data->resume_pending = true;
+			modem_cellular_enter_state(data, MODEM_CELLULAR_STATE_POWER_OFF_PULSE);
+			break;
+		}
+
+		if (powered_off &&
+		    modem_cellular_get_power_status(config) != MODEM_CELLULAR_POWER_STATUS_ON) {
+			/* Switched off with the power key, so an autostarting modem needs it too */
+			modem_cellular_enter_state(data, MODEM_CELLULAR_STATE_POWER_ON_PULSE);
+			break;
+		}
+
+		if (config->autostarts || config->vendor->common->force_autostart) {
+			modem_cellular_enter_state(data, MODEM_CELLULAR_STATE_AWAIT_POWER_ON);
+			break;
+		}
+
+		if (modem_cellular_gpio_is_enabled(&config->reset_gpio) &&
+		    config->reset_on_resume) {
+			modem_cellular_enter_state(data, MODEM_CELLULAR_STATE_RESET_PULSE);
+			break;
+		}
+
+		if (modem_cellular_gpio_is_enabled(&config->power_gpio)) {
+			if (modem_cellular_get_power_status(config) !=
+			    MODEM_CELLULAR_POWER_STATUS_ON) {
+				modem_cellular_enter_state(data,
+							   MODEM_CELLULAR_STATE_POWER_ON_PULSE);
+				break;
+			}
+
+			/* Modem is already powered (e.g. MCU-only reset). Pulsing the power
+			 * key now would toggle a running modem off, so skip it and bring up
+			 * the bus directly; the init script confirms the modem responds.
+			 * Still powered after a power-off, it enters recovery if not.
+			 */
+			data->power_on_skipped = !powered_off;
+		}
+
+		if ((config->vendor->instance != NULL) &&
+		    (config->vendor->instance->set_baudrate != NULL)) {
+			modem_cellular_enter_state(data, MODEM_CELLULAR_STATE_SET_BAUDRATE);
+		} else {
+			modem_cellular_enter_state(data, MODEM_CELLULAR_STATE_RUN_INIT_SCRIPT);
+		}
+		break;
+
+	case MODEM_CELLULAR_EVENT_SUSPEND:
+		/* Ends a restart, which kept the count through IDLE */
+		data->recovery_count = 0;
+		k_sem_give(&data->suspended_sem);
+		break;
+
+	default:
+		break;
+	}
+}
+
+static void modem_cellular_restart(struct modem_cellular_data *data)
+{
+	data->restart_requested = true;
+	data->restart_in_progress = true;
+	modem_cellular_enter_state(data, MODEM_CELLULAR_STATE_IDLE);
+	modem_cellular_idle_event_handler(data, MODEM_CELLULAR_EVENT_RESUME);
+}
+
+static int modem_cellular_on_idle_state_leave(struct modem_cellular_data *data)
+{
+	const struct modem_cellular_config *config = data->dev->config;
+	/* Without a status GPIO the modem stays powered unless a power GPIO can cycle it */
+	const bool powered = modem_cellular_gpio_is_enabled(&config->status_gpio)
+				     ? (modem_cellular_get_power_status(config) ==
+					MODEM_CELLULAR_POWER_STATUS_ON)
+				     : !modem_cellular_gpio_is_enabled(&config->power_gpio);
+	const bool baudrate_kept = data->baudrate_kept && powered &&
+				   !(modem_cellular_gpio_is_enabled(&config->reset_gpio) &&
+				     config->hold_reset_on_suspend);
+
+	k_sem_take(&data->suspended_sem, K_NO_WAIT);
+	data->baudrate_kept = false;
+
+	/* Revert to original baudrate if we have changed it. Boots that skip the power-on
+	 * and reset pulses would otherwise reach the baudrate script at the new speed,
+	 * unless the modem was left powered at it and still is.
+	 */
+	if ((data->original_baudrate != 0U) && !baudrate_kept) {
+		modem_cellular_baudrate_update(data, data->original_baudrate);
+	}
+
+	if (modem_cellular_gpio_is_enabled(&config->reset_gpio) && config->hold_reset_on_suspend) {
+		gpio_pin_set_dt(&config->reset_gpio, 0);
+	}
+
+	if (modem_cellular_gpio_is_enabled(&config->wake_gpio)) {
+		gpio_pin_set_dt(&config->wake_gpio, 1);
+	}
+
+	return 0;
+}
+
 static int modem_cellular_on_reset_pulse_state_enter(struct modem_cellular_data *data)
 {
 	const struct modem_cellular_config *config = data->dev->config;
@@ -1082,7 +1306,7 @@ static int modem_cellular_on_reset_pulse_state_enter(struct modem_cellular_data 
 	}
 
 	gpio_pin_set_dt(&config->reset_gpio, 1);
-	modem_cellular_start_timer(data, K_MSEC(config->vendor->reset_pulse_duration_ms));
+	modem_cellular_start_timer(data, K_MSEC(config->vendor->common->reset_pulse_duration_ms));
 	return 0;
 }
 
@@ -1125,7 +1349,9 @@ static int modem_cellular_on_reset_pulse_state_leave(struct modem_cellular_data 
 
 static int modem_cellular_on_await_reset_state_enter(struct modem_cellular_data *data)
 {
-	modem_cellular_start_timer(data, K_MSEC(CONFIG_MODEM_CELLULAR_RESET_POWER_ON_DELAY_MS));
+	const struct modem_cellular_config *config = data->dev->config;
+
+	modem_cellular_start_timer(data, K_MSEC(config->vendor->common->reset_power_on_delay_ms));
 	return 0;
 }
 
@@ -1167,7 +1393,7 @@ static int modem_cellular_on_power_on_pulse_state_enter(struct modem_cellular_da
 	}
 
 	gpio_pin_set_dt(&config->power_gpio, 1);
-	modem_cellular_start_timer(data, K_MSEC(config->vendor->power_pulse_duration_ms));
+	modem_cellular_start_timer(data, K_MSEC(config->vendor->common->power_pulse_duration_ms));
 	return 0;
 }
 
@@ -1201,7 +1427,7 @@ static int modem_cellular_on_await_power_on_state_enter(struct modem_cellular_da
 {
 	const struct modem_cellular_config *config = data->dev->config;
 
-	modem_cellular_start_timer(data, K_MSEC(config->vendor->startup_time_ms));
+	modem_cellular_start_timer(data, K_MSEC(config->vendor->common->startup_time_ms));
 	modem_pipe_attach(data->uart_pipe, modem_cellular_bus_pipe_handler, data);
 	return modem_pipe_open_async(data->uart_pipe);
 }
@@ -1220,7 +1446,8 @@ static void modem_cellular_await_power_on_event_handler(struct modem_cellular_da
 		modem_cellular_stop_timer(data);
 		__fallthrough;
 	case MODEM_CELLULAR_EVENT_TIMEOUT:
-		if (config->vendor->scripts.set_baudrate != NULL) {
+		if ((config->vendor->instance != NULL) &&
+		    (config->vendor->instance->set_baudrate != NULL)) {
 			modem_cellular_enter_state(data, MODEM_CELLULAR_STATE_SET_BAUDRATE);
 		} else {
 			modem_cellular_enter_state(data, MODEM_CELLULAR_STATE_RUN_INIT_SCRIPT);
@@ -1250,7 +1477,7 @@ static void modem_cellular_set_baudrate_event_handler(struct modem_cellular_data
 	switch (evt) {
 	case MODEM_CELLULAR_EVENT_BUS_OPENED:
 		modem_chat_attach(&data->chat, data->uart_pipe);
-		modem_cellular_run_script(data, config->vendor->scripts.set_baudrate);
+		modem_cellular_run_script(data, config->vendor->instance->set_baudrate);
 		break;
 
 	case MODEM_CELLULAR_EVENT_SCRIPT_FAILED:
@@ -1262,17 +1489,25 @@ static void modem_cellular_set_baudrate_event_handler(struct modem_cellular_data
 		__fallthrough;
 	case MODEM_CELLULAR_EVENT_SCRIPT_SUCCESS:
 		/* Let modem reconfigure */
-		modem_cellular_start_timer(data, K_MSEC(CONFIG_MODEM_CELLULAR_NEW_BAUDRATE_DELAY));
+		modem_cellular_start_timer(
+			data, K_MSEC(config->vendor->common->baudrate_update_delay_ms));
 		modem_chat_release(&data->chat);
 		modem_pipe_attach(data->uart_pipe, modem_cellular_bus_pipe_handler, data);
 		modem_pipe_close_async(data->uart_pipe);
 		break;
 
-	case MODEM_CELLULAR_EVENT_BUS_CLOSED:
-		/* Update UART port baudrate and preserve the original value */
-		data->original_baudrate = modem_cellular_baudrate_update(
-			data, CONFIG_MODEM_CELLULAR_NEW_BAUDRATE);
+	case MODEM_CELLULAR_EVENT_BUS_CLOSED: {
+		/* Update UART port baudrate. The UART may already be at the new baudrate when
+		 * it was kept, so preserve the original value from the first change.
+		 */
+		const uint32_t baudrate = modem_cellular_baudrate_update(
+			data, config->vendor->instance->target_baudrate);
+
+		if (data->original_baudrate == 0U) {
+			data->original_baudrate = baudrate;
+		}
 		break;
+	}
 
 	case MODEM_CELLULAR_EVENT_TIMEOUT:
 		modem_cellular_enter_state(data, MODEM_CELLULAR_STATE_RUN_INIT_SCRIPT);
@@ -1289,6 +1524,8 @@ static void modem_cellular_set_baudrate_event_handler(struct modem_cellular_data
 
 static int modem_cellular_on_run_init_script_state_enter(struct modem_cellular_data *data)
 {
+	data->init_script_failed = false;
+	data->init_script_index = 0U;
 	modem_pipe_attach(data->uart_pipe, modem_cellular_bus_pipe_handler, data);
 	return modem_pipe_open_async(data->uart_pipe);
 }
@@ -1319,10 +1556,17 @@ static void modem_cellular_recovery_event_handler(struct modem_cellular_data *da
 		 * next connect attempt. No-op when CMUX is not attached.
 		 */
 		modem_cmux_release(&data->cmux);
+		data->cmux_connect_failed = false;
+		/* The power cycle below loses the registration and any active context */
+		modem_cellular_clear_registration_status(data);
 
 		if (modem_cellular_gpio_is_enabled(&config->reset_gpio) &&
 		    config->reset_on_recovery) {
 			modem_cellular_enter_state(data, MODEM_CELLULAR_STATE_RESET_PULSE);
+		} else if (modem_cellular_gpio_is_enabled(&config->power_gpio) &&
+			   modem_cellular_get_power_status(config) ==
+				   MODEM_CELLULAR_POWER_STATUS_ON) {
+			modem_cellular_restart(data);
 		} else if (modem_cellular_gpio_is_enabled(&config->power_gpio)) {
 			modem_cellular_enter_state(data, MODEM_CELLULAR_STATE_POWER_ON_PULSE);
 		} else {
@@ -1331,6 +1575,11 @@ static void modem_cellular_recovery_event_handler(struct modem_cellular_data *da
 		break;
 
 	case MODEM_CELLULAR_EVENT_SUSPEND:
+		if (data->cmux_connect_failed) {
+			/* Still powered and likely in CMUX mode, as when suspended mid connect */
+			modem_cellular_connect_cmux_power_off(data);
+			break;
+		}
 		modem_cellular_enter_state(data, MODEM_CELLULAR_STATE_IDLE);
 		break;
 
@@ -1373,6 +1622,9 @@ static void modem_cellular_run_init_script_event_handler(struct modem_cellular_d
 							 enum modem_cellular_event evt)
 {
 	const struct modem_cellular_config *config = data->dev->config;
+	const struct modem_cellular_config_scripts *scripts = &config->vendor->common->scripts;
+	const struct modem_cellular_vendor_config_inst *instance = config->vendor->instance;
+	const struct modem_chat_script *init_script;
 	uint8_t imei_len;
 	uint8_t link_addr_len;
 	uint8_t *link_addr_ptr;
@@ -1381,12 +1633,22 @@ static void modem_cellular_run_init_script_event_handler(struct modem_cellular_d
 	switch (evt) {
 	case MODEM_CELLULAR_EVENT_BUS_OPENED:
 		modem_chat_attach(&data->chat, data->uart_pipe);
-		modem_cellular_run_script(data, config->vendor->scripts.init);
+		init_script = scripts->init != NULL ? scripts->init
+						    : instance->multi_init[data->init_script_index];
+		modem_cellular_run_script(data, init_script);
 		break;
 
 	case MODEM_CELLULAR_EVENT_SCRIPT_SUCCESS:
 		/* Modem responded, so a skipped power-on pulse was the right call. */
 		data->power_on_skipped = false;
+		data->init_script_index++;
+
+		if ((scripts->init == NULL) &&
+		    (data->init_script_index < instance->multi_init_num)) {
+			modem_cellular_run_script(data,
+						  instance->multi_init[data->init_script_index]);
+			break;
+		}
 
 		/* Get link_addr_len least significant bytes from IMEI as a link address */
 		imei_len = MODEM_CELLULAR_DATA_IMEI_LEN - 1; /* Exclude str end */
@@ -1409,16 +1671,21 @@ static void modem_cellular_run_init_script_event_handler(struct modem_cellular_d
 		break;
 
 	case MODEM_CELLULAR_EVENT_SUSPEND:
+		/* The modem is left powered, at the baudrate the init script is sent at, unless
+		 * the script failed at it and this is the suspend of exhausted recoveries.
+		 */
+		data->baudrate_kept = !data->init_script_failed;
 		modem_cellular_enter_state(data, MODEM_CELLULAR_STATE_IDLE);
 		break;
 
 	case MODEM_CELLULAR_EVENT_SCRIPT_FAILED:
+		data->init_script_failed = true;
 		if (data->power_on_skipped) {
 			/* Skipped the power-on pulse assuming the modem was already up, but
-			 * it did not respond. Power it on now rather than entering recovery.
+			 * it did not respond. Power-cycle it rather than entering recovery.
 			 */
 			data->power_on_skipped = false;
-			modem_cellular_enter_state(data, MODEM_CELLULAR_STATE_POWER_ON_PULSE);
+			modem_cellular_restart(data);
 			break;
 		}
 
@@ -1439,6 +1706,8 @@ static int modem_cellular_on_connect_cmux_state_enter(struct modem_cellular_data
 	data->suspend_pending = false;
 	data->cmux_connect_failed = false;
 	data->cmux_bus_opened = false;
+	/* Drop any DLCI2 pipe from a previous session, it is reassigned once DLCI2 opens */
+	data->cmd_pipe = NULL;
 	modem_cellular_start_timer(data, K_MSEC(100));
 	return 0;
 }
@@ -1543,7 +1812,7 @@ static void modem_cellular_open_dlci1_event_handler(struct modem_cellular_data *
 						    enum modem_cellular_event evt)
 {
 	const struct modem_cellular_config *config = data->dev->config;
-	const struct modem_chat_script *dlci_script = config->vendor->scripts.dlci_setup;
+	const struct modem_chat_script *dlci_script = config->vendor->common->scripts.dlci_setup;
 
 	switch (evt) {
 	case MODEM_CELLULAR_EVENT_DLCI1_OPENED:
@@ -1623,7 +1892,7 @@ static void modem_cellular_open_dlci2_event_handler(struct modem_cellular_data *
 						    enum modem_cellular_event evt)
 {
 	const struct modem_cellular_config *config = data->dev->config;
-	const struct modem_chat_script *dlci_script = config->vendor->scripts.dlci_setup;
+	const struct modem_chat_script *dlci_script = config->vendor->common->scripts.dlci_setup;
 
 	switch (evt) {
 	case MODEM_CELLULAR_EVENT_DLCI2_OPENED:
@@ -1792,7 +2061,7 @@ static void modem_cellular_run_network_script_event_handler(struct modem_cellula
 
 	switch (evt) {
 	case MODEM_CELLULAR_EVENT_TIMEOUT:
-		modem_cellular_run_script(data, config->vendor->scripts.network);
+		modem_cellular_run_script(data, config->vendor->common->scripts.network);
 		break;
 	case MODEM_CELLULAR_EVENT_SCRIPT_FAILED:
 		modem_cellular_script_failed(data);
@@ -1836,6 +2105,28 @@ static int modem_cellular_on_await_dial_state_enter(struct modem_cellular_data *
 	return 0;
 }
 
+/*
+ * Dial once the PPP interface is admin up. The dial state attaches the chat to DLCI2, so
+ * wait until no script runs on DLCI1, as in the await registered state.
+ */
+static bool modem_cellular_await_dial_try_dial(struct modem_cellular_data *data)
+{
+	const struct modem_cellular_config *config = data->dev->config;
+
+	if (!net_if_is_admin_up(modem_ppp_get_iface(config->ppp))) {
+		return false;
+	}
+
+	if (modem_chat_is_running(&data->chat)) {
+		/* Replace a pending periodic deadline, which can be seconds away */
+		modem_cellular_update_timer(data, MODEM_CELLULAR_CHAT_BUSY_RETRY_TIMEOUT);
+	} else {
+		modem_cellular_enter_state(data, MODEM_CELLULAR_STATE_RUN_DIAL_SCRIPT);
+	}
+
+	return true;
+}
+
 static void modem_cellular_await_dial_event_handler(struct modem_cellular_data *data,
 						    enum modem_cellular_event evt)
 {
@@ -1844,33 +2135,40 @@ static void modem_cellular_await_dial_event_handler(struct modem_cellular_data *
 
 	switch (evt) {
 	case MODEM_CELLULAR_EVENT_DIAL:
-		modem_cellular_enter_state(data, MODEM_CELLULAR_STATE_RUN_DIAL_SCRIPT);
+		/* Entering the state with the interface up skipped the periodic timer */
+		if (!modem_cellular_await_dial_try_dial(data)) {
+			modem_cellular_start_timer(data, MODEM_CELLULAR_PERIODIC_SCRIPT_TIMEOUT);
+		}
 		break;
 
 	case MODEM_CELLULAR_EVENT_SCRIPT_SUCCESS:
 		modem_cellular_script_success(data);
-		modem_cellular_start_timer(data, MODEM_CELLULAR_PERIODIC_SCRIPT_TIMEOUT);
+		if (!modem_cellular_await_dial_try_dial(data)) {
+			modem_cellular_start_timer(data, MODEM_CELLULAR_PERIODIC_SCRIPT_TIMEOUT);
+		}
 		break;
 
 	case MODEM_CELLULAR_EVENT_SCRIPT_FAILED:
 		modem_cellular_script_failed(data);
 		if (modem_cellular_is_script_retry_exceeded(data)) {
-			modem_cellular_enter_state(data, MODEM_CELLULAR_STATE_IDLE);
-			modem_cellular_delegate_event(data, MODEM_CELLULAR_EVENT_RESUME);
-		} else {
+			modem_cellular_restart(data);
+		} else if (!modem_cellular_await_dial_try_dial(data)) {
 			modem_cellular_start_timer(data, MODEM_CELLULAR_PERIODIC_SCRIPT_TIMEOUT);
 		}
 		break;
 
 	case MODEM_CELLULAR_EVENT_TIMEOUT:
-		if (config->vendor->scripts.periodic == NULL) {
+		if (modem_cellular_await_dial_try_dial(data)) {
+			break;
+		}
+		if (config->vendor->common->scripts.periodic == NULL) {
 			break;
 		}
 		if (atomic_get(&data->periodic_paused)) {
 			data->periodic_timeout_skipped = true;
 			break;
 		}
-		ret = modem_cellular_run_script(data, config->vendor->scripts.periodic);
+		ret = modem_cellular_run_script(data, config->vendor->common->scripts.periodic);
 		if (ret < 0) {
 			LOG_WRN("periodic %s %s, rearming timer", "timer",
 				ret == -EBUSY ? "busy" : "failed");
@@ -1887,7 +2185,7 @@ static void modem_cellular_await_dial_event_handler(struct modem_cellular_data *
 			break;
 		}
 		data->periodic_timeout_skipped = false;
-		if (modem_cellular_run_script(data, config->vendor->scripts.periodic) < 0) {
+		if (modem_cellular_run_script(data, config->vendor->common->scripts.periodic) < 0) {
 			LOG_WRN("periodic kick busy, rearming timer");
 			modem_cellular_start_timer(data, MODEM_CELLULAR_PERIODIC_SCRIPT_TIMEOUT);
 		}
@@ -1925,7 +2223,7 @@ static void modem_cellular_run_dial_script_event_handler(struct modem_cellular_d
 
 	switch (evt) {
 	case MODEM_CELLULAR_EVENT_TIMEOUT:
-		ret = modem_cellular_run_script(data, config->vendor->scripts.dial);
+		ret = modem_cellular_run_script(data, config->vendor->common->scripts.dial);
 		if (ret < 0) {
 			LOG_WRN("dial script %s, rearming timer",
 				ret == -EBUSY ? "busy" : "failed");
@@ -1972,7 +2270,7 @@ static void modem_cellular_run_dial_script_event_handler(struct modem_cellular_d
 		/* Restart immediately, if we are waiting to retry the dial-script */
 		if (!modem_chat_is_running(&data->chat)) {
 			modem_cellular_stop_timer(data);
-			modem_cellular_run_script(data, config->vendor->scripts.dial);
+			modem_cellular_run_script(data, config->vendor->common->scripts.dial);
 		}
 		break;
 	case MODEM_CELLULAR_EVENT_HANGUP:
@@ -1993,10 +2291,43 @@ static int modem_cellular_on_await_registered_state_enter(struct modem_cellular_
 {
 	modem_chat_attach(&data->chat, data->dlci1_pipe);
 	modem_cellular_start_timer(data, MODEM_CELLULAR_PERIODIC_SCRIPT_TIMEOUT);
-	if (modem_cellular_is_registered(data)) {
+	if (modem_cellular_is_attached(data)) {
 		modem_cellular_delegate_event(data, MODEM_CELLULAR_EVENT_REGISTERED);
 	}
 	return 0;
+}
+
+static void modem_cellular_await_registered_next(struct modem_cellular_data *data)
+{
+	const struct modem_cellular_config *config = data->dev->config;
+
+	if (modem_cellular_has_network_script(config)) {
+		modem_cellular_enter_state(data, MODEM_CELLULAR_STATE_RUN_DIAL_SCRIPT);
+	} else {
+		modem_cellular_enter_state(data, MODEM_CELLULAR_STATE_REGISTERED);
+	}
+}
+
+/*
+ * Move on once the modem is registered. The dial state attaches the chat to DLCI2, so
+ * wait until no script runs on DLCI1: neither the periodic script nor a script run by
+ * an API call such as cellular_get_signal(), whose result the state machine never sees.
+ */
+static bool modem_cellular_await_registered_try_next(struct modem_cellular_data *data)
+{
+	/* An active data context counts as registration, as on entering the state */
+	if (!modem_cellular_is_attached(data)) {
+		return false;
+	}
+
+	if (modem_chat_is_running(&data->chat)) {
+		/* Replace a pending periodic deadline, which can be seconds away */
+		modem_cellular_update_timer(data, MODEM_CELLULAR_CHAT_BUSY_RETRY_TIMEOUT);
+	} else {
+		modem_cellular_await_registered_next(data);
+	}
+
+	return true;
 }
 
 static void modem_cellular_await_registered_event_handler(struct modem_cellular_data *data,
@@ -2008,28 +2339,32 @@ static void modem_cellular_await_registered_event_handler(struct modem_cellular_
 	switch (evt) {
 	case MODEM_CELLULAR_EVENT_SCRIPT_SUCCESS:
 		modem_cellular_script_success(data);
-		modem_cellular_start_timer(data, MODEM_CELLULAR_PERIODIC_SCRIPT_TIMEOUT);
+		if (!modem_cellular_await_registered_try_next(data)) {
+			modem_cellular_start_timer(data, MODEM_CELLULAR_PERIODIC_SCRIPT_TIMEOUT);
+		}
 		break;
 
 	case MODEM_CELLULAR_EVENT_SCRIPT_FAILED:
 		modem_cellular_script_failed(data);
 		if (modem_cellular_is_script_retry_exceeded(data)) {
-			modem_cellular_enter_state(data, MODEM_CELLULAR_STATE_IDLE);
-			modem_cellular_delegate_event(data, MODEM_CELLULAR_EVENT_RESUME);
-		} else {
+			modem_cellular_restart(data);
+		} else if (!modem_cellular_await_registered_try_next(data)) {
 			modem_cellular_start_timer(data, MODEM_CELLULAR_PERIODIC_SCRIPT_TIMEOUT);
 		}
 		break;
 
 	case MODEM_CELLULAR_EVENT_TIMEOUT:
-		if (config->vendor->scripts.periodic == NULL) {
+		if (modem_cellular_await_registered_try_next(data)) {
+			break;
+		}
+		if (config->vendor->common->scripts.periodic == NULL) {
 			break;
 		}
 		if (atomic_get(&data->periodic_paused)) {
 			data->periodic_timeout_skipped = true;
 			break;
 		}
-		ret = modem_cellular_run_script(data, config->vendor->scripts.periodic);
+		ret = modem_cellular_run_script(data, config->vendor->common->scripts.periodic);
 		if (ret < 0) {
 			LOG_WRN("periodic %s %s, rearming timer", "timer",
 				ret == -EBUSY ? "busy" : "failed");
@@ -2046,18 +2381,14 @@ static void modem_cellular_await_registered_event_handler(struct modem_cellular_
 			break;
 		}
 		data->periodic_timeout_skipped = false;
-		if (modem_cellular_run_script(data, config->vendor->scripts.periodic) < 0) {
+		if (modem_cellular_run_script(data, config->vendor->common->scripts.periodic) < 0) {
 			LOG_WRN("periodic kick busy, rearming timer");
 			modem_cellular_start_timer(data, MODEM_CELLULAR_PERIODIC_SCRIPT_TIMEOUT);
 		}
 		break;
 
 	case MODEM_CELLULAR_EVENT_REGISTERED:
-		if (modem_cellular_has_network_script(config)) {
-			modem_cellular_enter_state(data, MODEM_CELLULAR_STATE_RUN_DIAL_SCRIPT);
-		} else {
-			modem_cellular_enter_state(data, MODEM_CELLULAR_STATE_REGISTERED);
-		}
+		modem_cellular_await_registered_try_next(data);
 		break;
 	case MODEM_CELLULAR_EVENT_PPP_DEAD:
 		if (net_if_is_admin_up(modem_ppp_get_iface(config->ppp))) {
@@ -2113,9 +2444,8 @@ static void modem_cellular_registered_event_handler(struct modem_cellular_data *
 		modem_cellular_script_failed(data);
 		if (modem_cellular_is_script_retry_exceeded(data)) {
 			net_if_carrier_off(modem_ppp_get_iface(config->ppp));
-			modem_cellular_enter_state(data, MODEM_CELLULAR_STATE_IDLE);
-			modem_cellular_delegate_event(data, MODEM_CELLULAR_EVENT_RESUME);
 			LOG_WRN("Maximum script failures reached, restarting modem");
+			modem_cellular_restart(data);
 		} else {
 			modem_cellular_start_timer(data, MODEM_CELLULAR_PERIODIC_SCRIPT_TIMEOUT);
 		}
@@ -2124,14 +2454,14 @@ static void modem_cellular_registered_event_handler(struct modem_cellular_data *
 		break;
 
 	case MODEM_CELLULAR_EVENT_TIMEOUT:
-		if (config->vendor->scripts.periodic == NULL) {
+		if (config->vendor->common->scripts.periodic == NULL) {
 			break;
 		}
 		if (atomic_get(&data->periodic_paused)) {
 			data->periodic_timeout_skipped = true;
 			break;
 		}
-		ret = modem_cellular_run_script(data, config->vendor->scripts.periodic);
+		ret = modem_cellular_run_script(data, config->vendor->common->scripts.periodic);
 		if (ret < 0) {
 			LOG_WRN("periodic %s %s, rearming timer", "timer",
 				ret == -EBUSY ? "busy" : "failed");
@@ -2148,7 +2478,7 @@ static void modem_cellular_registered_event_handler(struct modem_cellular_data *
 			break;
 		}
 		data->periodic_timeout_skipped = false;
-		ret = modem_cellular_run_script(data, config->vendor->scripts.periodic);
+		ret = modem_cellular_run_script(data, config->vendor->common->scripts.periodic);
 		if (ret < 0) {
 			LOG_WRN("periodic %s %s, rearming timer", "kick",
 				ret == -EBUSY ? "busy" : "failed");
@@ -2212,11 +2542,12 @@ static void modem_cellular_await_ppp_dead_event_handler(struct modem_cellular_da
 		break;
 	case MODEM_CELLULAR_EVENT_PPP_DEAD:
 		/* Wait for the channel to return to AT mode after PPP termination */
-		modem_cellular_update_timer(data, K_MSEC(config->vendor->reset_pulse_duration_ms));
+		modem_cellular_update_timer(
+			data, K_MSEC(config->vendor->common->reset_pulse_duration_ms));
 		break;
 	case MODEM_CELLULAR_EVENT_TIMEOUT:
 		if (modem_cellular_has_network_script(config) &&
-		    !modem_cellular_is_registered(data)) {
+		    !modem_cellular_is_attached(data)) {
 			modem_cellular_enter_state(data, MODEM_CELLULAR_STATE_AWAIT_REGISTERED);
 		} else if (IS_ENABLED(CONFIG_MODEM_CELLULAR_ON_DEMAND_CONNECT) &&
 			   !net_if_is_admin_up(modem_ppp_get_iface(config->ppp))) {
@@ -2277,9 +2608,9 @@ static void modem_cellular_init_power_off_event_handler(struct modem_cellular_da
 		/* Fallback to `reset_pulse_duration_ms` if `cmux_disconnect_timeout_ms` not
 		 * specified as this was the behaviour before Zephyr v4.5.
 		 */
-		disconnect_timeout_ms = config->vendor->cmux_disconnect_timeout_ms > 0U
-						? config->vendor->cmux_disconnect_timeout_ms
-						: config->vendor->reset_pulse_duration_ms;
+		disconnect_timeout_ms = config->vendor->common->cmux_disconnect_timeout_ms > 0U
+						? config->vendor->common->cmux_disconnect_timeout_ms
+						: config->vendor->common->reset_pulse_duration_ms;
 		/* Unless signalled, wait for the modem to return from CMUX to AT mode */
 		modem_cellular_start_timer(data, K_MSEC(disconnect_timeout_ms));
 		break;
@@ -2310,7 +2641,7 @@ static int modem_cellular_on_run_shutdown_script_state_enter(struct modem_cellul
 	const struct modem_cellular_config *config = data->dev->config;
 
 	modem_chat_attach(&data->chat, data->cmd_pipe);
-	return modem_cellular_run_script(data, config->vendor->scripts.shutdown);
+	return modem_cellular_run_script(data, config->vendor->common->scripts.shutdown);
 }
 
 static void modem_cellular_run_shutdown_script_event_handler(struct modem_cellular_data *data,
@@ -2328,7 +2659,7 @@ static void modem_cellular_run_shutdown_script_event_handler(struct modem_cellul
 	case MODEM_CELLULAR_EVENT_SCRIPT_SUCCESS:
 		modem_pipe_close_async(data->uart_pipe);
 		data->cmd_pipe = NULL;
-		modem_cellular_enter_state(data, MODEM_CELLULAR_STATE_IDLE);
+		modem_cellular_enter_state(data, MODEM_CELLULAR_STATE_AWAIT_POWER_OFF);
 		break;
 
 	default:
@@ -2348,7 +2679,7 @@ static int modem_cellular_on_power_off_pulse_state_enter(struct modem_cellular_d
 
 	data->cmd_pipe = NULL;
 	gpio_pin_set_dt(&config->power_gpio, 1);
-	modem_cellular_start_timer(data, K_MSEC(config->vendor->power_pulse_duration_ms));
+	modem_cellular_start_timer(data, K_MSEC(config->vendor->common->power_pulse_duration_ms));
 	return 0;
 }
 
@@ -2378,15 +2709,41 @@ static int modem_cellular_on_await_power_off_state_enter(struct modem_cellular_d
 {
 	const struct modem_cellular_config *config = data->dev->config;
 
-	modem_cellular_start_timer(data, K_MSEC(config->vendor->shutdown_time_ms));
+	/* Some modems only power off once the wake line is released */
+	if (modem_cellular_gpio_is_enabled(&config->wake_gpio)) {
+		gpio_pin_set_dt(&config->wake_gpio, 0);
+	}
+
+	if (modem_cellular_gpio_is_enabled(&config->status_gpio)) {
+		data->power_off_deadline =
+			k_uptime_get() + config->vendor->common->shutdown_time_ms;
+		modem_cellular_start_timer(data, MODEM_CELLULAR_STATUS_POLL_TIMEOUT);
+	} else {
+		modem_cellular_start_timer(data, K_MSEC(config->vendor->common->shutdown_time_ms));
+	}
+
 	return 0;
 }
 
 static void modem_cellular_await_power_off_event_handler(struct modem_cellular_data *data,
 							enum modem_cellular_event evt)
 {
+	const struct modem_cellular_config *config = data->dev->config;
+
 	switch (evt) {
 	case MODEM_CELLULAR_EVENT_TIMEOUT:
+		if (modem_cellular_gpio_is_enabled(&config->status_gpio) &&
+		    modem_cellular_get_power_status(config) != MODEM_CELLULAR_POWER_STATUS_OFF) {
+			if (k_uptime_get() < data->power_off_deadline) {
+				modem_cellular_start_timer(data,
+							   MODEM_CELLULAR_STATUS_POLL_TIMEOUT);
+				break;
+			}
+
+			LOG_WRN("modem still powered %u ms after power-off",
+				config->vendor->common->shutdown_time_ms);
+		}
+
 		modem_cellular_enter_state(data, MODEM_CELLULAR_STATE_IDLE);
 		break;
 
@@ -2600,6 +2957,22 @@ static void modem_cellular_event_handler(struct modem_cellular_data *data,
 
 	modem_cellular_log_event(evt);
 
+	if (evt == MODEM_CELLULAR_EVENT_SUSPEND) {
+		data->resume_pending = false;
+		data->restart_requested = false;
+		data->restart_in_progress = false;
+	}
+
+	if ((evt == MODEM_CELLULAR_EVENT_RESUME) && (data->event_ptr == &data->resume_pending) &&
+	    !data->resume_pending) {
+		return;
+	}
+
+	if ((evt == MODEM_CELLULAR_EVENT_RESUME) && (state != MODEM_CELLULAR_STATE_IDLE)) {
+		data->resume_pending = true;
+		return;
+	}
+
 	if ((evt == MODEM_CELLULAR_EVENT_SCRIPT_SUCCESS ||
 	     evt == MODEM_CELLULAR_EVENT_SCRIPT_FAILED) &&
 	    data->event_ptr != data->script_running) {
@@ -2789,7 +3162,9 @@ static int modem_cellular_get_signal(const struct device *dev,
 	int ret = -ENOTSUP;
 	struct modem_cellular_data *data = (struct modem_cellular_data *)dev->data;
 
-	if ((data->state != MODEM_CELLULAR_STATE_AWAIT_REGISTERED) &&
+	/* States in which the chat is attached to DLCI1, the AT channel */
+	if ((data->state != MODEM_CELLULAR_STATE_AWAIT_DIAL) &&
+	    (data->state != MODEM_CELLULAR_STATE_AWAIT_REGISTERED) &&
 	    (data->state != MODEM_CELLULAR_STATE_REGISTERED)) {
 		return -ENODATA;
 	}
@@ -3005,7 +3380,7 @@ int cellular_modem_pause_periodic_script(const struct device *dev)
 	const struct modem_cellular_config *config = dev->config;
 	struct modem_cellular_data *data = dev->data;
 
-	if (config->vendor->scripts.periodic == NULL) {
+	if (config->vendor->common->scripts.periodic == NULL) {
 		return -ENOTSUP;
 	}
 
@@ -3021,7 +3396,7 @@ int cellular_modem_resume_periodic_script(const struct device *dev)
 	const struct modem_cellular_config *config = dev->config;
 	struct modem_cellular_data *data = dev->data;
 
-	if (config->vendor->scripts.periodic == NULL) {
+	if (config->vendor->common->scripts.periodic == NULL) {
 		return -ENOTSUP;
 	}
 
@@ -3037,6 +3412,12 @@ int cellular_modem_resume_periodic_script(const struct device *dev)
 static const struct cellular_stats *modem_cellular_get_stats(const struct device *dev)
 {
 	struct modem_cellular_data *data = (struct modem_cellular_data *)dev->data;
+
+	/* Receive losses are counted by the modem modules themselves */
+	data->stats.uart_rx_dropped_bytes =
+		modem_backend_uart_get_receive_dropped(&data->uart_backend);
+	data->stats.cmux_frames_dropped = modem_cmux_get_frames_dropped(&data->cmux);
+	data->stats.cmux_rx_dropped_bytes = modem_cmux_get_receive_dropped(&data->cmux);
 
 	return &data->stats;
 }
@@ -3078,6 +3459,10 @@ int modem_cellular_pm_action(const struct device *dev, enum pm_device_action act
 		}
 		modem_cellular_delegate_event(data, MODEM_CELLULAR_EVENT_SUSPEND);
 		ret = k_sem_take(&data->suspended_sem, K_SECONDS(30));
+		if (ret < 0) {
+			LOG_WRN("Suspend timed out, modem stays active");
+			modem_cellular_delegate_event(data, MODEM_CELLULAR_EVENT_RESUME);
+		}
 		break;
 
 	default:
@@ -3151,6 +3536,83 @@ static void modem_cellular_ring_gpio_callback(const struct device *dev, struct g
 	modem_cellular_delegate_event(data, MODEM_CELLULAR_EVENT_RING);
 }
 
+/* Releasing a pipe leaves a real UART backend receiving into the instance */
+#if defined(CONFIG_ZTEST) && !defined(CONFIG_MODEM_BACKEND_UART)
+void modem_cellular_ztest_halt(const struct device *dev)
+{
+	struct modem_cellular_data *data = (struct modem_cellular_data *)dev->data;
+	const struct modem_cellular_config *config = dev->config;
+	struct k_work_sync sync;
+	struct modem_cellular_event_pkg event;
+
+	k_work_cancel_delayable_sync(&data->timeout_work, &sync);
+	k_work_cancel_sync(&data->event_dispatch_work, &sync);
+
+	net_mgmt_del_event_callback(&data->net_mgmt_event_callback);
+#if defined(CONFIG_MODEM_CELLULAR_ON_DEMAND_CONNECT)
+	net_mgmt_del_event_callback(&data->if_event_callback);
+#endif
+
+	if (modem_cellular_gpio_is_enabled(&config->ring_gpio)) {
+		gpio_pin_interrupt_configure_dt(&config->ring_gpio, GPIO_INT_DISABLE);
+		gpio_remove_callback(config->ring_gpio.port, &data->ring_gpio_cb);
+	}
+
+	modem_cellular_notify_user_pipes_disconnected(data);
+	modem_chat_release(&data->chat);
+	modem_ppp_release(config->ppp);
+	modem_cmux_release(&data->cmux);
+
+	if (data->uart_pipe != NULL) {
+		modem_pipe_release(data->uart_pipe);
+	}
+
+	if (data->dlci1_pipe != NULL) {
+		modem_pipe_release(data->dlci1_pipe);
+	}
+
+	if (data->dlci2_pipe != NULL) {
+		modem_pipe_release(data->dlci2_pipe);
+	}
+
+	for (uint8_t i = 0; i < config->user_pipes_size; i++) {
+		struct modem_cellular_user_pipe *user_pipe = &config->user_pipes[i];
+
+		if (user_pipe->pipe != NULL) {
+			modem_pipe_release(user_pipe->pipe);
+		}
+	}
+
+	while (k_msgq_get(&data->event_queue, &event, K_NO_WAIT) == 0) {
+	}
+	k_work_cancel_sync(&data->event_dispatch_work, &sync);
+	k_work_cancel_delayable_sync(&data->timeout_work, &sync);
+
+	/* Halting bypasses the idle state, which normally forgets the registration */
+	modem_cellular_clear_registration_status(data);
+	net_if_dormant_on(modem_ppp_get_iface(config->ppp));
+
+	/* Return to the state modem_cellular_init() expects on a fresh boot */
+	data->state = MODEM_CELLULAR_STATE_IDLE;
+	data->original_baudrate = 0;
+	data->apn[0] = '\0';
+	data->recovery_count = 0;
+	data->script_failure_counter = 0;
+	atomic_clear(&data->periodic_paused);
+	data->periodic_timeout_skipped = false;
+	data->power_on_skipped = false;
+	data->baudrate_kept = false;
+	data->init_script_failed = false;
+	data->suspend_pending = false;
+	data->cmux_connect_failed = false;
+	data->cmux_bus_opened = false;
+	data->restart_requested = false;
+	data->restart_in_progress = false;
+	data->resume_pending = false;
+	data->cmd_pipe = NULL;
+}
+#endif /* CONFIG_ZTEST && !CONFIG_MODEM_BACKEND_UART */
+
 static void modem_cellular_init_apn(struct modem_cellular_data *data)
 {
 #ifdef CONFIG_MODEM_CELLULAR_APN
@@ -3161,7 +3623,7 @@ static void modem_cellular_init_apn(struct modem_cellular_data *data)
 #endif
 
 	modem_chat_script_init(&data->apn_script);
-	modem_chat_script_set_name(&data->apn_script, "modem_celullar_set_apn");
+	modem_chat_script_set_name(&data->apn_script, "modem_cellular_set_apn");
 	modem_chat_script_set_abort_matches(&data->apn_script,
 					    abort_matches,
 					    ARRAY_SIZE(abort_matches));
@@ -3175,11 +3637,21 @@ int modem_cellular_init(const struct device *dev)
 	struct modem_cellular_data *data = (struct modem_cellular_data *)dev->data;
 	struct modem_cellular_config *config = (struct modem_cellular_config *)dev->config;
 	const struct gpio_dt_spec *dtr_gpio = NULL;
+	bool single_init;
+	bool multi_init;
 
 	data->dev = dev;
 
-	__ASSERT_NO_MSG(config->vendor->scripts.init != NULL);
-	__ASSERT_NO_MSG(config->vendor->scripts.dial != NULL);
+	__ASSERT_NO_MSG(config->vendor != NULL);
+	__ASSERT_NO_MSG(config->vendor->common != NULL);
+	single_init = config->vendor->common->scripts.init != NULL;
+	multi_init = (config->vendor->instance != NULL) &&
+		     (config->vendor->instance->multi_init != NULL);
+
+	/* Exactly one of `single_init` and `multi_init` must be true */
+	__ASSERT_NO_MSG(single_init != multi_init);
+	__ASSERT_NO_MSG(!multi_init || (config->vendor->instance->multi_init_num > 0U));
+	__ASSERT_NO_MSG(config->vendor->common->scripts.dial != NULL);
 
 	/* On-demand connect drives the dial off the PPP interface admin state. A
 	 * modem whose vendor configuration provides a network chat script instead
@@ -3332,16 +3804,16 @@ int modem_cellular_init(const struct device *dev)
 			.user_data = data,
 			.receive_buf = data->chat_receive_buf,
 			.receive_buf_size = ARRAY_SIZE(data->chat_receive_buf),
-			.delimiter = (const uint8_t *)config->vendor->chat_delimiter,
-			.delimiter_size = strlen(config->vendor->chat_delimiter),
-			.filter = (const uint8_t *)config->vendor->chat_filter,
-			.filter_size = config->vendor->chat_filter
-					       ? strlen(config->vendor->chat_filter)
+			.delimiter = (const uint8_t *)config->vendor->common->chat_delimiter,
+			.delimiter_size = strlen(config->vendor->common->chat_delimiter),
+			.filter = (const uint8_t *)config->vendor->common->chat_filter,
+			.filter_size = config->vendor->common->chat_filter
+					       ? strlen(config->vendor->common->chat_filter)
 					       : 0,
 			.argv = data->chat_argv,
 			.argv_size = ARRAY_SIZE(data->chat_argv),
-			.unsol_matches = config->vendor->unsol_matches.matches,
-			.unsol_matches_size = config->vendor->unsol_matches.size,
+			.unsol_matches = config->vendor->common->unsol_matches.matches,
+			.unsol_matches_size = config->vendor->common->unsol_matches.size,
 		};
 
 		modem_chat_init(&data->chat, &chat_config);

@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include <errno.h>
 #include <signal.h>
 #include <time.h>
 #include <unistd.h>
@@ -111,7 +112,10 @@ ZTEST(posix_timers, test_timer_overrun)
 
 	zassert_ok(timer_create(CLOCK_MONOTONIC, &sig, &timerid));
 
-	/*Set the timer to expire every 500 milliseconds*/
+	/* Overrun count must be 0 before any timer expiration */
+	zassert_equal(timer_getoverrun(timerid), 0, "Overrun count should be 0 before expiration");
+
+	/* Set the timer to expire every 500 milliseconds */
 	value.it_interval.tv_sec = 0;
 	value.it_interval.tv_nsec = 500000000;
 	value.it_value.tv_sec = 0;
@@ -120,6 +124,67 @@ ZTEST(posix_timers, test_timer_overrun)
 	k_sleep(K_MSEC(2500));
 
 	zassert_equal(timer_getoverrun(timerid), 4, "Number of overruns is incorrect");
+
+	/* Subsequent call must return 0 since overruns were already reported */
+	zassert_equal(timer_getoverrun(timerid), 0,
+		      "Consecutive timer_getoverrun() call should return 0");
+}
+
+ZTEST(posix_timers, test_timer_invalid_params)
+{
+	struct sigevent sig = {0};
+	struct itimerspec value;
+
+	sig.sigev_notify = SIGEV_NONE;
+
+	zassert_ok(timer_create(CLOCK_MONOTONIC, &sig, &timerid));
+
+	/* timer_getoverrun with NULL timer */
+	errno = 0;
+	zassert_equal(timer_getoverrun((timer_t)0), -1);
+	zassert_equal(errno, EINVAL);
+
+	/* timer_gettime with NULL timer */
+	errno = 0;
+	zassert_equal(timer_gettime((timer_t)0, &value), -1);
+	zassert_equal(errno, EINVAL);
+
+	/* timer_gettime with NULL its */
+	errno = 0;
+	zassert_equal(timer_gettime(timerid, NULL), -1);
+	zassert_equal(errno, EINVAL);
+
+	/* timer_settime with NULL timer */
+	value.it_interval.tv_sec = 0;
+	value.it_interval.tv_nsec = 0;
+	value.it_value.tv_sec = 1;
+	value.it_value.tv_nsec = 0;
+	errno = 0;
+	zassert_equal(timer_settime((timer_t)0, 0, &value, NULL), -1);
+	zassert_equal(errno, EINVAL);
+
+	/* timer_settime with NULL value */
+	errno = 0;
+	zassert_equal(timer_settime(timerid, 0, NULL, NULL), -1);
+	zassert_equal(errno, EINVAL);
+
+	/* timer_settime with invalid flags */
+	errno = 0;
+	zassert_equal(timer_settime(timerid, ~TIMER_ABSTIME, &value, NULL), -1);
+	zassert_equal(errno, EINVAL);
+
+	/* timer_settime with negative it_value.tv_sec */
+	value.it_value.tv_sec = -1;
+	errno = 0;
+	zassert_equal(timer_settime(timerid, 0, &value, NULL), -1);
+	zassert_equal(errno, EINVAL);
+
+	/* timer_settime with negative it_interval.tv_sec */
+	value.it_value.tv_sec = 1;
+	value.it_interval.tv_sec = -1;
+	errno = 0;
+	zassert_equal(timer_settime(timerid, 0, &value, NULL), -1);
+	zassert_equal(errno, EINVAL);
 }
 
 ZTEST(posix_timers, test_one_shot__SIGEV_SIGNAL)
@@ -230,6 +295,194 @@ ZTEST(posix_timers, test_TIMER_ABSTIME_large_timeout)
 	/* A correct build fires exactly once at the 5 s absolute expiry */
 	k_sleep(K_MSEC(3500));
 	zassert_equal(exp_count, 1, "TIMER_ABSTIME fired %d times, expected 1", exp_count);
+}
+
+static atomic_t in_handler;
+static atomic_t handler_calls;
+static atomic_t helper_done;
+static atomic_t helper_quit;
+static K_SEM_DEFINE(helper_sem, 0, 1);
+static struct k_thread helper_thread;
+static K_THREAD_STACK_DEFINE(helper_stack, 1024 + CONFIG_TEST_EXTRA_STACK_SIZE);
+
+static void busy_handler(union sigval val)
+{
+	ARG_UNUSED(val);
+
+	atomic_set(&in_handler, 1);
+	atomic_inc(&handler_calls);
+	k_busy_wait(USEC_PER_MSEC);
+	atomic_set(&in_handler, 0);
+}
+
+struct helper_args {
+	const struct itimerspec *value;
+	int create_ret;
+	int settime_ret;
+};
+
+/* Create and arm a timer when asked, so that it usually expires on this thread's CPU. */
+static void timer_start_helper(void *p1, void *p2, void *p3)
+{
+	struct helper_args *args = p1;
+	struct sigevent sig = {
+		.sigev_notify = SIGEV_SIGNAL,
+		.sigev_notify_function = busy_handler,
+	};
+
+	ARG_UNUSED(p2);
+	ARG_UNUSED(p3);
+
+	for (;;) {
+		k_sem_take(&helper_sem, K_FOREVER);
+		if (atomic_get(&helper_quit) != 0) {
+			break;
+		}
+
+		args->create_ret = timer_create(CLOCK_MONOTONIC, &sig, &timerid);
+		args->settime_ret = -1;
+		if (args->create_ret == 0) {
+			args->settime_ret = timer_settime(timerid, 0, args->value, NULL);
+		}
+		atomic_set(&helper_done, 1);
+	}
+}
+
+ZTEST(posix_timers, test_timer_delete_waits_for_handler)
+{
+	static const struct itimerspec periodic = {
+		.it_value.tv_nsec = NSEC_PER_MSEC,
+		.it_interval.tv_nsec = NSEC_PER_MSEC,
+	};
+	static const struct itimerspec oneshot = {
+		.it_value.tv_nsec = NSEC_PER_MSEC,
+	};
+	struct helper_args args;
+	bool still_running = false;
+	int seen_periodic = 0;
+	int seen_oneshot = 0;
+	atomic_val_t calls;
+	bool is_periodic;
+	int64_t end;
+	int ret = 0;
+
+	if (!IS_ENABLED(CONFIG_SMP) || (arch_num_cpus() < 2)) {
+		ztest_test_skip();
+	}
+
+	atomic_clear(&helper_quit);
+	k_thread_create(&helper_thread, helper_stack, K_THREAD_STACK_SIZEOF(helper_stack),
+			timer_start_helper, &args, NULL, NULL, K_PRIO_PREEMPT(1), 0, K_NO_WAIT);
+
+	for (int i = 0; i < 20; i++) {
+		is_periodic = (i % 2) == 0;
+		args.value = is_periodic ? &periodic : &oneshot;
+		atomic_clear(&helper_done);
+		k_sem_give(&helper_sem);
+
+		/* Delete the timer while its expiry function runs on another CPU. */
+		end = k_uptime_get() + 100;
+		while ((atomic_get(&helper_done) == 0) && (k_uptime_get() < end)) {
+		}
+		while ((atomic_get(&in_handler) == 0) && (k_uptime_get() < end)) {
+		}
+
+		if (atomic_get(&in_handler) != 0) {
+			if (is_periodic) {
+				seen_periodic++;
+			} else {
+				seen_oneshot++;
+			}
+		}
+
+		/* The helper thread has not run yet; let it arm the timer. */
+		while (atomic_get(&helper_done) == 0) {
+			k_msleep(1);
+		}
+		if ((args.create_ret != 0) || (args.settime_ret != 0)) {
+			break;
+		}
+
+		ret = timer_delete(timerid);
+		if (ret == 0) {
+			timerid = -1;
+		}
+		still_running = atomic_get(&in_handler) != 0;
+		if ((ret != 0) || still_running) {
+			break;
+		}
+	}
+
+	atomic_set(&helper_quit, 1);
+	k_sem_give(&helper_sem);
+	k_thread_join(&helper_thread, K_FOREVER);
+
+	zassert_ok(args.create_ret);
+	zassert_ok(args.settime_ret);
+	zassert_ok(ret);
+	zassert_false(still_running, "expiry function still running after timer_delete()");
+
+	calls = atomic_get(&handler_calls);
+	k_msleep(20);
+	zassert_equal(atomic_get(&handler_calls), calls,
+		      "expiry function called after timer_delete()");
+
+	TC_PRINT("handler seen: periodic %d/10, one-shot %d/10\n", seen_periodic, seen_oneshot);
+
+	if ((seen_periodic + seen_oneshot) == 0) {
+		ztest_test_skip();
+	}
+}
+
+ZTEST(posix_timers, test_timer_create_null_evp)
+{
+	struct itimerspec value, ovalue;
+
+	zassert_ok(timer_create(CLOCK_MONOTONIC, NULL, &timerid));
+	zassert_not_equal(timerid, -1);
+
+	/* Arm one-shot timer with short expiration (50 ms) */
+	value.it_interval.tv_sec = 0;
+	value.it_interval.tv_nsec = 0;
+	value.it_value.tv_sec = 0;
+	value.it_value.tv_nsec = 50 * NSEC_PER_MSEC;
+	zassert_ok(timer_settime(timerid, 0, &value, &ovalue));
+
+	/* Verify remaining time is initially non-zero */
+	zassert_ok(timer_gettime(timerid, &value));
+	zassert_true(value.it_value.tv_sec > 0 || value.it_value.tv_nsec > 0);
+
+	/* Wait for timer expiration */
+	k_sleep(K_MSEC(100));
+
+	/*
+	 * Under IEEE Std 1003.1-2017, NULL evp defaults to SIGEV_SIGNAL/SIGALRM.
+	 * Asynchronous signal delivery is not yet implemented in Zephyr,
+	 * so verify observable expiration state via timer_gettime().
+	 */
+	zassert_ok(timer_gettime(timerid, &value));
+	zassert_equal(value.it_value.tv_sec, 0);
+	zassert_equal(value.it_value.tv_nsec, 0);
+
+	/* Verify timer delete succeeds */
+	zassert_ok(timer_delete(timerid));
+	timerid = -1;
+}
+
+ZTEST(posix_timers, test_timer_create_invalid_params)
+{
+	timer_t tid;
+
+	/* Null timerid must fail with EINVAL */
+	zassert_equal(timer_create(CLOCK_MONOTONIC, NULL, NULL), -1);
+	zassert_equal(errno, EINVAL);
+
+	/* Invalid clockid must fail with EINVAL */
+	zassert_equal(timer_create((clockid_t)-1, NULL, &tid), -1);
+	zassert_equal(errno, EINVAL);
+
+	zassert_equal(timer_create((clockid_t)9999, NULL, &tid), -1);
+	zassert_equal(errno, EINVAL);
 }
 
 static void after(void *arg)

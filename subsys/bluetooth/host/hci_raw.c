@@ -55,10 +55,11 @@ NET_BUF_POOL_FIXED_DEFINE(hci_cmd_pool, BT_BUF_CMD_TX_COUNT,
 			  BT_BUF_CMD_SIZE(CONFIG_BT_BUF_CMD_TX_SIZE), 0, NULL);
 NET_BUF_POOL_FIXED_DEFINE(hci_acl_pool, CONFIG_BT_BUF_ACL_TX_COUNT,
 			  BT_BUF_ACL_SIZE(CONFIG_BT_BUF_ACL_TX_SIZE), 0, NULL);
-#if defined(CONFIG_BT_ISO)
+#if defined(CONFIG_BT_ISO_TX) && defined(CONFIG_BT_CTLR_ISO_TX_BUFFER_SIZE)
 NET_BUF_POOL_FIXED_DEFINE(hci_iso_pool, CONFIG_BT_ISO_TX_BUF_COUNT,
-			  BT_ISO_SDU_BUF_SIZE(CONFIG_BT_ISO_TX_MTU), 0, NULL);
-#endif /* CONFIG_BT_ISO */
+			  BT_BUF_SIZE(BT_HCI_ISO_HDR_SIZE + CONFIG_BT_CTLR_ISO_TX_BUFFER_SIZE), 0,
+			  NULL);
+#endif /* CONFIG_BT_ISO_TX && CONFIG_BT_CTLR_ISO_TX_BUFFER_SIZE */
 
 #if DT_HAS_CHOSEN(zephyr_bt_hci)
 #define BT_HCI_NODE   DT_CHOSEN(zephyr_bt_hci)
@@ -119,11 +120,11 @@ struct net_buf *bt_buf_get_tx(enum bt_buf_type type, k_timeout_t timeout,
 	case BT_BUF_ACL_OUT:
 		pool = &hci_acl_pool;
 		break;
-#if defined(CONFIG_BT_ISO)
+#if defined(CONFIG_BT_ISO_TX) && defined(CONFIG_BT_CTLR_ISO_TX_BUFFER_SIZE)
 	case BT_BUF_ISO_OUT:
 		pool = &hci_iso_pool;
 		break;
-#endif /* CONFIG_BT_ISO */
+#endif /* CONFIG_BT_ISO_TX && CONFIG_BT_CTLR_ISO_TX_BUFFER_SIZE */
 	default:
 		LOG_ERR("Invalid tx type: %u", type);
 		return NULL;
@@ -158,13 +159,9 @@ struct net_buf *bt_buf_get_evt(uint8_t evt, bool discardable, k_timeout_t timeou
 
 static int bt_recv(const struct device *dev, struct net_buf *buf)
 {
-	uint8_t type = buf->data[0];
-
 	ARG_UNUSED(dev);
 
 	LOG_DBG("buf %p len %u", buf, buf->len);
-
-	bt_monitor_send(bt_monitor_opcode(type, BT_MONITOR_RX), buf->data + 1, buf->len - 1);
 
 	k_fifo_put(raw_rx, net_buf_take(&buf));
 
@@ -178,9 +175,6 @@ int bt_send(struct net_buf *buf)
 	}
 
 	LOG_DBG("buf %p type %u len %u", buf, buf->data[0], buf->len);
-
-	bt_monitor_send(bt_monitor_opcode(buf->data[0], BT_MONITOR_TX),
-			buf->data + 1, buf->len - 1);
 
 	return bt_hci_send(bt_dev.hci, buf);
 }

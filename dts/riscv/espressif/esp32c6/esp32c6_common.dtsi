@@ -27,6 +27,7 @@
 		zephyr,entropy = &trng0;
 		zephyr,flash-controller = &flash;
 		zephyr,bt-hci = &esp32_bt_hci;
+		zephyr,crypto-hash = &sha;
 	};
 
 	cpus {
@@ -90,6 +91,14 @@
 
 	ieee802154: ieee802154 {
 		compatible = "espressif,esp32-ieee802154";
+		status = "disabled";
+	};
+
+	brownout: brownout {
+		compatible = "espressif,esp32-brownout";
+		interrupts = <LP_RTC_TIMER_INTR_SOURCE IRQ_DEFAULT_PRIORITY 0>;
+		interrupt-parent = <&intc>;
+		brown-out-threshold-microvolt = <2510000>;
 		status = "disabled";
 	};
 
@@ -299,6 +308,7 @@
 		systimer0: systimer@6000a000 {
 			compatible = "espressif,esp32-systimer";
 			reg = <0x6000a000 DT_SIZE_K(4)>;
+			clock-frequency = <DT_FREQ_M(16)>;
 			interrupts = <SYSTIMER_TARGET0_EDGE_INTR_SOURCE IRQ_DEFAULT_PRIORITY 0>;
 			interrupt-parent = <&intc>;
 			status = "okay";
@@ -441,6 +451,14 @@
 			ngpios = <30>;   /* 0..29 */
 		};
 
+		sdm0: sdm@60091f00 {
+			compatible = "espressif,esp32-sdm";
+			reg = <0x60091f00 0x28>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+			status = "disabled";
+		};
+
 		rtc_timer: rtc_timer@600b0c00 {
 			compatible = "espressif,esp32-rtc-timer";
 			reg = <0x600b0c00 DT_SIZE_K(1)>;
@@ -460,6 +478,15 @@
 			rts-pin = <2>;
 			cts-pin = <3>;
 			current-speed = <115200>;
+			status = "disabled";
+		};
+
+		rtc_wdt: watchdog@600b1c00 {
+			compatible = "espressif,esp32-rtc-wdt";
+			reg = <0x600b1c00 DT_SIZE_K(1)>;
+			clocks = <&clock ESP32_MODULE_MAX>;
+			interrupts = <LP_WDT_INTR_SOURCE IRQ_DEFAULT_PRIORITY 0>;
+			interrupt-parent = <&intc>;
 			status = "disabled";
 		};
 

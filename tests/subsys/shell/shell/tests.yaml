@@ -6,6 +6,13 @@ tests:
     min_ram: 32
     integration_platforms:
       - native_sim
+  shell.core.no_assert:
+    min_flash: 64
+    min_ram: 32
+    extra_configs:
+      - CONFIG_ASSERT=n
+    integration_platforms:
+      - native_sim
   shell.core.metakeys:
     min_flash: 64
     min_ram: 32
@@ -14,6 +21,15 @@ tests:
     platform_exclude:
       # flaky tests, platform disables icount with > 1 CPU
       - qemu_x86_64/atom
+    integration_platforms:
+      - native_sim
+  shell.core.log_backend:
+    min_flash: 64
+    min_ram: 32
+    extra_configs:
+      - CONFIG_LOG=y
+      - CONFIG_LOG_MODE_DEFERRED=y
+      - CONFIG_SHELL_LOG_BACKEND=y
     integration_platforms:
       - native_sim
   # all tests below are just a build test verifying config options, it fails if run

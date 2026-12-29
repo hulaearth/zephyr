@@ -11,6 +11,10 @@
 #include "psc3m6.cm33.dtsi"
 
 / {
+	chosen {
+		zephyr,crypto-hash = &mxcryptolite_crypto;
+	};
+
 	soc {
 		dma0: dw@52180000 {
 			compatible = "infineon,dma";
@@ -296,48 +300,143 @@
 		};
 
 		scb0: scb@52820000 {
-			compatible = "infineon,scb";
+			compatible = "infineon,mxscb-4.5", "infineon,scb";
 			reg = <0x52820000 0xfe0>;
 			interrupts = <31 4>;
 			clk-dst = <0x400>;
 			zephyr,disabling-power-states = <&deepsleep &deepsleep_ram>;
 			status = "disabled";
+
+			scb0_uart: uart0 {
+				compatible = "infineon,scb-uart";
+				status = "disabled";
+			};
+
+			scb0_i2c: i2c0 {
+				compatible = "infineon,scb-i2c";
+				#address-cells = <1>;
+				#size-cells = <0>;
+				status = "disabled";
+			};
+
+			scb0_spi: spi0 {
+				compatible = "infineon,scb-spi";
+				#address-cells = <1>;
+				#size-cells = <0>;
+				status = "disabled";
+			};
 		};
 
 		scb1: scb@52840000 {
-			compatible = "infineon,scb";
+			compatible = "infineon,mxscb-4.5", "infineon,scb";
 			reg = <0x52840000 0xfe0>;
 			interrupts = <39 4>;
 			clk-dst = <0x402>;
 			zephyr,disabling-power-states = <&deepsleep &deepsleep_ram>;
 			status = "disabled";
+
+			scb1_uart: uart1 {
+				compatible = "infineon,scb-uart";
+				status = "disabled";
+			};
+
+			scb1_i2c: i2c1 {
+				compatible = "infineon,scb-i2c";
+				#address-cells = <1>;
+				#size-cells = <0>;
+				status = "disabled";
+			};
+
+			scb1_spi: spi1 {
+				compatible = "infineon,scb-spi";
+				#address-cells = <1>;
+				#size-cells = <0>;
+				status = "disabled";
+			};
 		};
 
 		scb2: scb@52850000 {
-			compatible = "infineon,scb";
+			compatible = "infineon,mxscb-4.5", "infineon,scb";
 			reg = <0x52850000 0xfe0>;
 			interrupts = <40 4>;
 			clk-dst = <0x404>;
 			zephyr,disabling-power-states = <&deepsleep &deepsleep_ram>;
 			status = "disabled";
+
+			scb2_uart: uart2 {
+				compatible = "infineon,scb-uart";
+				status = "disabled";
+			};
+
+			scb2_i2c: i2c2 {
+				compatible = "infineon,scb-i2c";
+				#address-cells = <1>;
+				#size-cells = <0>;
+				status = "disabled";
+			};
+
+			scb2_spi: spi2 {
+				compatible = "infineon,scb-spi";
+				#address-cells = <1>;
+				#size-cells = <0>;
+				status = "disabled";
+			};
 		};
 
 		scb3: scb@52860000 {
-			compatible = "infineon,scb";
+			compatible = "infineon,mxscb-4.5", "infineon,scb";
 			reg = <0x52860000 0xfe0>;
 			interrupts = <41 4>;
 			clk-dst = <0x406>;
 			zephyr,disabling-power-states = <&deepsleep &deepsleep_ram>;
 			status = "disabled";
+
+			scb3_uart: uart3 {
+				compatible = "infineon,scb-uart";
+				status = "disabled";
+			};
+
+			scb3_i2c: i2c3 {
+				compatible = "infineon,scb-i2c";
+				#address-cells = <1>;
+				#size-cells = <0>;
+				status = "disabled";
+			};
+
+			scb3_spi: spi3 {
+				compatible = "infineon,scb-spi";
+				#address-cells = <1>;
+				#size-cells = <0>;
+				status = "disabled";
+			};
 		};
 
 		scb4: scb@52870000 {
-			compatible = "infineon,scb";
+			compatible = "infineon,mxscb-4.5", "infineon,scb";
 			reg = <0x52870000 0xfe0>;
 			interrupts = <42 4>;
 			clk-dst = <0x408>;
 			zephyr,disabling-power-states = <&deepsleep &deepsleep_ram>;
 			status = "disabled";
+
+			scb4_uart: uart4 {
+				compatible = "infineon,scb-uart";
+				status = "disabled";
+			};
+
+			scb4_i2c: i2c4 {
+				compatible = "infineon,scb-i2c";
+				#address-cells = <1>;
+				#size-cells = <0>;
+				status = "disabled";
+			};
+
+			scb4_spi: spi4 {
+				compatible = "infineon,scb-spi";
+				#address-cells = <1>;
+				#size-cells = <0>;
+				status = "disabled";
+			};
 		};
 
 		tcpwm0: tcpwm0@52a00000 {
@@ -857,7 +956,11 @@
 			startup-clk-div = <24>;
 			startup-0-count = <200>;
 			startup-0-sar = <1>;
+			startup-0-csg-chan = <1>;
 			startup-1-count = <50>;
+			startup-1-csg-slice = <1>;
+			startup-2-count = <1>;
+			startup-2-csg-ready = <1>;
 
 			/* The SAR driver starts conversions through this trigger. */
 			trig-in-0-type = <IFX_HPPASS_TR_FW_PULSE>;
@@ -867,21 +970,198 @@
 				compatible = "infineon,hppass-sar-adc-v3",
 					     "infineon,hppass-sar-adc";
 				reg = <0x00080000 0x10000>;
-				interrupts = <125 4>;
+				interrupts = <125 4>, <156 4>;
+				interrupt-names = "sar", "fifo";
 				#address-cells = <1>;
 				#size-cells = <0>;
 				#io-channel-cells = <1>;
 				status = "disabled";
 			};
+
+			dac0: dac@90000 {
+				compatible = "infineon,hppass-dac-v3";
+				reg = <0x00090000 0x400>;
+				#address-cells = <1>;
+				#size-cells = <0>;
+				#io-channel-cells = <1>;
+				status = "disabled";
+			};
+
+			dac1: dac@90400 {
+				compatible = "infineon,hppass-dac-v3";
+				reg = <0x00090400 0x400>;
+				#address-cells = <1>;
+				#size-cells = <0>;
+				#io-channel-cells = <1>;
+				status = "disabled";
+			};
+
+			csg0: csg@b0000 {
+				compatible = "infineon,hppass-csg-v3", "infineon,hppass-csg";
+				reg = <0x000b0000 0x10000>;
+				ranges;
+				interrupts = <155 4>;
+				clk-dst = <0x1b>;
+				#address-cells = <1>;
+				#size-cells = <1>;
+				infineon,num-slices = <9>;
+				infineon,slice-reg-spacing = <0x40>;
+				status = "disabled";
+
+				comp0: comparator@b0000 {
+					compatible = "infineon,hppass-csg-comp";
+					reg = <0x000b0000 0x40>;
+					status = "disabled";
+				};
+
+				csg_dac0: dac@b0004 {
+					compatible = "infineon,hppass-csg-dac";
+					reg = <0x000b0004 0x20>;
+					interrupts = <146 4>;
+					#io-channel-cells = <1>;
+					status = "disabled";
+				};
+
+				comp1: comparator@b0040 {
+					compatible = "infineon,hppass-csg-comp";
+					reg = <0x000b0040 0x40>;
+					status = "disabled";
+				};
+
+				csg_dac1: dac@b0044 {
+					compatible = "infineon,hppass-csg-dac";
+					reg = <0x000b0044 0x20>;
+					interrupts = <147 4>;
+					#io-channel-cells = <1>;
+					status = "disabled";
+				};
+
+				comp2: comparator@b0080 {
+					compatible = "infineon,hppass-csg-comp";
+					reg = <0x000b0080 0x40>;
+					status = "disabled";
+				};
+
+				csg_dac2: dac@b0084 {
+					compatible = "infineon,hppass-csg-dac";
+					reg = <0x000b0084 0x20>;
+					interrupts = <148 4>;
+					#io-channel-cells = <1>;
+					status = "disabled";
+				};
+
+				comp3: comparator@b00c0 {
+					compatible = "infineon,hppass-csg-comp";
+					reg = <0x000b00c0 0x40>;
+					status = "disabled";
+				};
+
+				csg_dac3: dac@b00c4 {
+					compatible = "infineon,hppass-csg-dac";
+					reg = <0x000b00c4 0x20>;
+					interrupts = <149 4>;
+					#io-channel-cells = <1>;
+					status = "disabled";
+				};
+
+				comp4: comparator@b0100 {
+					compatible = "infineon,hppass-csg-comp";
+					reg = <0x000b0100 0x40>;
+					status = "disabled";
+				};
+
+				csg_dac4: dac@b0104 {
+					compatible = "infineon,hppass-csg-dac";
+					reg = <0x000b0104 0x20>;
+					interrupts = <150 4>;
+					#io-channel-cells = <1>;
+					status = "disabled";
+				};
+
+				comp5: comparator@b0140 {
+					compatible = "infineon,hppass-csg-comp";
+					reg = <0x000b0140 0x40>;
+					status = "disabled";
+				};
+
+				csg_dac5: dac@b0144 {
+					compatible = "infineon,hppass-csg-dac";
+					reg = <0x000b0144 0x20>;
+					interrupts = <151 4>;
+					#io-channel-cells = <1>;
+					status = "disabled";
+				};
+
+				comp6: comparator@b0180 {
+					compatible = "infineon,hppass-csg-comp";
+					reg = <0x000b0180 0x40>;
+					status = "disabled";
+				};
+
+				csg_dac6: dac@b0184 {
+					compatible = "infineon,hppass-csg-dac";
+					reg = <0x000b0184 0x20>;
+					interrupts = <152 4>;
+					#io-channel-cells = <1>;
+					status = "disabled";
+				};
+
+				comp7: comparator@b01c0 {
+					compatible = "infineon,hppass-csg-comp";
+					reg = <0x000b01c0 0x40>;
+					status = "disabled";
+				};
+
+				csg_dac7: dac@b01c4 {
+					compatible = "infineon,hppass-csg-dac";
+					reg = <0x000b01c4 0x20>;
+					interrupts = <153 4>;
+					#io-channel-cells = <1>;
+					status = "disabled";
+				};
+
+				comp8: comparator@b0200 {
+					compatible = "infineon,hppass-csg-comp";
+					reg = <0x000b0200 0x40>;
+					status = "disabled";
+				};
+
+				csg_dac8: dac@b0204 {
+					compatible = "infineon,hppass-csg-dac";
+					reg = <0x000b0204 0x20>;
+					interrupts = <154 4>;
+					#io-channel-cells = <1>;
+					status = "disabled";
+				};
+			};
 		};
 
 		scb5: scb@52c00000 {
-			compatible = "infineon,scb";
+			compatible = "infineon,mxscb-4.5", "infineon,scb";
 			reg = <0x52c00000 0xfe0>;
 			interrupts = <43 4>;
 			clk-dst = <0x600>;
 			zephyr,disabling-power-states = <&deepsleep &deepsleep_ram>;
 			status = "disabled";
+
+			scb5_uart: uart5 {
+				compatible = "infineon,scb-uart";
+				status = "disabled";
+			};
+
+			scb5_i2c: i2c5 {
+				compatible = "infineon,scb-i2c";
+				#address-cells = <1>;
+				#size-cells = <0>;
+				status = "disabled";
+			};
+
+			scb5_spi: spi5 {
+				compatible = "infineon,scb-spi";
+				#address-cells = <1>;
+				#size-cells = <0>;
+				status = "disabled";
+			};
 		};
 	};
 

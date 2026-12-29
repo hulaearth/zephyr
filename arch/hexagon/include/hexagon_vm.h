@@ -49,6 +49,16 @@
 /* Special trap0 numbers */
 #define HEXAGON_VM_hwconfig    31
 
+/* GSR fields of a guest event */
+#define HEXAGON_VM_GSR_IE_BIT 30
+#define GSR_CAUSE_MASK        0xff
+
+/* GSR.CAUSE of a stack-limit exception */
+#define HEXAGON_CAUSE_STACK_LIMIT 0x27
+
+/* Max VCPUs the HVM loader gives a guest */
+#define HEXAGON_VM_MAX_VCPUS 4U
+
 /* Page table entry bits */
 #define __HVM_PDE_S_4KB   0
 #define __HVM_PDE_S_16KB  1
@@ -99,6 +109,10 @@
 #define __HVM_LINEAR_W 0x4
 #define __HVM_LINEAR_X 0x8
 
+/* Position of the xwru nibble in the low word */
+#define __HVM_LINEAR_XWRU_SHIFT 28U
+#define __HVM_LINEAR_XWRU_MASK  (0xFU << __HVM_LINEAR_XWRU_SHIFT)
+
 /* Linear entry "size" field encodings (high word, bits 20-23) */
 #define __HVM_LINEAR_SIZE_4KB  0
 #define __HVM_LINEAR_SIZE_16KB 1
@@ -140,7 +154,8 @@ static inline void hexagon_linear_entry_set(struct hexagon_linear_entry *entry, 
 					    uintptr_t va, uint32_t size_class, uint32_t xwru,
 					    uint32_t cache_attr, uint32_t extra_high)
 {
-	entry->low = ((pa >> 12) & 0xFFFFFFU) | ((cache_attr & 0x7U) << 24) | (xwru << 28);
+	entry->low = ((pa >> 12) & 0xFFFFFFU) | ((cache_attr & 0x7U) << 24) |
+		     (xwru << __HVM_LINEAR_XWRU_SHIFT);
 	entry->high = ((va >> 12) & 0xFFFFFU) | ((size_class & 0xFU) << 20) | extra_high;
 }
 
@@ -208,7 +223,13 @@ static inline uintptr_t hexagon_linear_entry_end(const struct hexagon_linear_ent
 /** @brief xwru nibble of a linear entry, as __HVM_LINEAR_{R,W,X,U} bits. */
 static inline uint32_t hexagon_linear_entry_xwru(const struct hexagon_linear_entry *entry)
 {
-	return entry->low >> 28;
+	return entry->low >> __HVM_LINEAR_XWRU_SHIFT;
+}
+
+/** @brief Replace the xwru nibble of a linear entry. */
+static inline void hexagon_linear_entry_set_xwru(struct hexagon_linear_entry *entry, uint32_t xwru)
+{
+	entry->low = (entry->low & ~__HVM_LINEAR_XWRU_MASK) | (xwru << __HVM_LINEAR_XWRU_SHIFT);
 }
 #endif /* _ASMLANGUAGE */
 
@@ -503,6 +524,34 @@ static inline int32_t hexagon_vm_setvec(void *ptr)
 			   "r28", "r31", "sa0", "lc0", "sa1", "lc1", "m0",
 			   "m1", "usr", "p0", "p1", "p2", "p3");
 	return r0_val;
+}
+
+/**
+ * @brief Start another VCPU of this VM.
+ *
+ * The new VCPU runs at @p pc on @p sp in guest mode with interrupts
+ * disabled, sharing the caller's event vectors and memory map. HVM
+ * passes it no argument.
+ *
+ * @param pc Entry point, 4-byte aligned.
+ * @param sp Initial stack pointer, 8-byte aligned.
+ *
+ * @return HVM id of the new VCPU.
+ * @retval -1 The VCPU could not be started.
+ */
+static inline int32_t hexagon_vm_start(void (*pc)(void), void *sp)
+{
+	register uint32_t r0_val __asm__("r0") = (uint32_t)(uintptr_t)pc;
+	register uint32_t r1_val __asm__("r1") = (uint32_t)(uintptr_t)sp;
+
+	__asm__ volatile("trap1(#%[trap_id])"
+			 : "+r"(r0_val), "+r"(r1_val)
+			 : [trap_id] "i"(HEXAGON_VM_vmstart)
+			 : "r2", "r3", "r4", "r5", "r6", "r7", "r8", "r9",
+			   "r10", "r11", "r12", "r13", "r14", "r15", "r28",
+			   "r31", "sa0", "lc0", "sa1", "lc1", "m0", "m1",
+			   "usr", "p0", "p1", "p2", "p3", "memory");
+	return (int32_t)r0_val;
 }
 
 static inline void hexagon_vm_stop(enum VM_STOP_STATUS status)

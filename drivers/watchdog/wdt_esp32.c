@@ -10,7 +10,7 @@
 #if defined(CONFIG_SOC_SERIES_ESP32C5) || defined(CONFIG_SOC_SERIES_ESP32C61) ||                   \
 	defined(CONFIG_SOC_SERIES_ESP32C6) || defined(CONFIG_SOC_SERIES_ESP32H2)
 #include <soc/lp_aon_reg.h>
-#elif !defined(CONFIG_SOC_SERIES_ESP32P4)
+#elif !defined(CONFIG_SOC_SERIES_ESP32P4) && !defined(CONFIG_SOC_SERIES_ESP32S31)
 #include <soc/rtc_cntl_reg.h>
 #endif
 #include <soc/timer_group_reg.h>
@@ -23,7 +23,8 @@
 #include <zephyr/drivers/interrupt_controller/intc_esp32.h>
 #include <zephyr/device.h>
 
-#if CONFIG_ESP32_PM_POWER_DOWN_PERIPHERAL_IN_LIGHT_SLEEP && SOC_MWDT_SUPPORT_SLEEP_RETENTION
+#if CONFIG_SOC_FAMILY_ESPRESSIF_PM_POWER_DOWN_PERIPHERAL_IN_LIGHT_SLEEP &&                         \
+	SOC_MWDT_SUPPORT_SLEEP_RETENTION
 #define WDT_SLEEP_RETENTION_ENABLED 1
 #else
 #define WDT_SLEEP_RETENTION_ENABLED 0
@@ -234,16 +235,17 @@ static DEVICE_API(wdt, wdt_api) = {
 
 #define ESP32_WDT_INIT(idx)							   \
 	static struct wdt_esp32_data wdt##idx##_data;				   \
-	static struct wdt_esp32_config wdt_esp32_config##idx = {		   \
+	static const struct wdt_esp32_config wdt_esp32_config##idx = {		   \
 		.wdt_inst = WDT_MWDT##idx,	\
 		.irq_source = DT_IRQ_BY_IDX(DT_NODELABEL(wdt##idx), 0, irq),	\
 		.irq_priority = DT_IRQ_BY_IDX(DT_NODELABEL(wdt##idx), 0, priority),	\
 		.irq_flags = DT_IRQ_BY_IDX(DT_NODELABEL(wdt##idx), 0, flags),	\
-		.clock_dev = DEVICE_DT_GET(DT_INST_CLOCKS_CTLR(idx)), \
-		.clock_subsys = (clock_control_subsys_t)DT_INST_CLOCKS_CELL(idx, offset), \
+		.clock_dev = DEVICE_DT_GET(DT_CLOCKS_CTLR(DT_NODELABEL(wdt##idx))), \
+		.clock_subsys = (clock_control_subsys_t)DT_CLOCKS_CELL(DT_NODELABEL(wdt##idx), \
+								       offset), \
 	};									   \
 										   \
-	DEVICE_DT_INST_DEFINE(idx,						   \
+	DEVICE_DT_DEFINE(DT_NODELABEL(wdt##idx), \
 			      wdt_esp32_init,					   \
 			      NULL,						   \
 			      &wdt##idx##_data,					   \

@@ -73,6 +73,7 @@ struct gt911_point_reg {
 
 /** GT911 data. */
 struct gt911_data {
+	struct input_common_data common;
 	/** Device pointer. */
 	const struct device *dev;
 	/** Work queue (for deferred read). */
@@ -177,14 +178,15 @@ static int gt911_process(const struct device *dev)
 	/* touch events */
 	for (i = 0; i < points; i++) {
 		if (CONFIG_INPUT_GT911_MAX_TOUCH_POINTS > 1) {
-			input_report_abs(dev, INPUT_ABS_MT_SLOT, point_reg[i].id, true, K_FOREVER);
+			input_report_abs(dev, INPUT_ABS_MT_SLOT, point_reg[i].id);
 		}
 
 		row = ((point_reg[i].high_y) << 8U) | point_reg[i].low_y;
 		col = ((point_reg[i].high_x) << 8U) | point_reg[i].low_x;
 
-		input_touchscreen_report_pos(dev, col, row, K_FOREVER);
-		input_report_key(dev, INPUT_BTN_TOUCH, 1, true, K_FOREVER);
+		input_touchscreen_report_pos(dev, col, row);
+		input_report_key(dev, INPUT_BTN_TOUCH, 1);
+		input_sync(dev);
 	}
 
 	/* release events */
@@ -199,14 +201,15 @@ static int gt911_process(const struct device *dev)
 		if (j == points) {
 			if (CONFIG_INPUT_GT911_MAX_TOUCH_POINTS > 1) {
 				input_report_abs(dev, INPUT_ABS_MT_SLOT,
-						 data->prev_point_reg[i].id, true, K_FOREVER);
+						 data->prev_point_reg[i].id);
 			}
 			row = ((data->prev_point_reg[i].high_y) << 8U) |
 			      data->prev_point_reg[i].low_y;
 			col = ((data->prev_point_reg[i].high_x) << 8U) |
 			      data->prev_point_reg[i].low_x;
-			input_touchscreen_report_pos(dev, col, row, K_FOREVER);
-			input_report_key(dev, INPUT_BTN_TOUCH, 0, true, K_FOREVER);
+			input_touchscreen_report_pos(dev, col, row);
+			input_report_key(dev, INPUT_BTN_TOUCH, 0);
+			input_sync(dev);
 		}
 	}
 
@@ -356,7 +359,11 @@ static int gt911_init(const struct device *dev)
 	 * below to find the device.
 	 */
 	if (config->int_gpio.port != NULL) {
-		r = gpio_pin_configure_dt(&config->int_gpio, GPIO_OUTPUT_INACTIVE);
+		/* The GT911 samples the physical INT level during reset to
+		 * select its I2C address. Use GPIO_OUTPUT_LOW so address
+		 * selection is independent of the interrupt polarity.
+		 */
+		r = gpio_pin_configure_dt(&config->int_gpio, GPIO_OUTPUT_LOW);
 		if (r < 0) {
 			LOG_ERR("Could not configure int GPIO pin");
 			return r;

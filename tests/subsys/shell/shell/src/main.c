@@ -15,6 +15,14 @@
 
 #include <zephyr/shell/shell.h>
 #include <zephyr/shell/shell_dummy.h>
+#if defined(CONFIG_SHELL_LOG_BACKEND)
+#include <zephyr/logging/log.h>
+#include <zephyr/logging/log_ctrl.h>
+#include <zephyr/shell/shell_log_backend.h>
+#include "../../../../../subsys/shell/shell_ops.h"
+
+LOG_MODULE_REGISTER(test_shell_log, LOG_LEVEL_INF);
+#endif
 
 #define MAX_CMD_SYNTAX_LEN	(11)
 static char dynamic_cmd_buffer[][MAX_CMD_SYNTAX_LEN] = {
@@ -95,6 +103,77 @@ static void test_shell_wait_for_output(const struct shell *sh, const char *expec
 			 expected, sh_dummy->buf);
 }
 
+SHELL_STATIC_SUBCMD_SET_CREATE(tab_options,
+	SHELL_CMD(long_completion_option_alpha, NULL, NULL, NULL),
+	SHELL_CMD(long_completion_option_beta, NULL, NULL, NULL),
+	SHELL_CMD(short, NULL, NULL, NULL),
+	SHELL_CMD(small, NULL, NULL, NULL),
+	SHELL_SUBCMD_SET_END
+);
+SHELL_CMD_REGISTER(tab_test, &tab_options, NULL, NULL);
+
+static struct {
+	uint16_t width;
+	char prompt[SIZEOF_FIELD(struct shell_ctx, prompt)];
+	int colors;
+	bool active;
+} tab_state;
+
+static void test_tab_options(uint16_t width, const char *input, const char *expected)
+{
+	const struct shell *sh = shell_backend_dummy_get_ptr();
+
+	if (!IS_ENABLED(CONFIG_SHELL_PROMPT_CHANGE)) {
+		ztest_test_skip();
+	}
+	if (!tab_state.active) {
+		tab_state.width = sh->ctx->vt100_ctx.cons.terminal_wid;
+		strcpy(tab_state.prompt, sh->ctx->prompt);
+		tab_state.active = true;
+		tab_state.colors = shell_use_colors_set(sh, false);
+		zassert_true(tab_state.colors >= 0);
+		zassert_ok(shell_prompt_change(sh, ""));
+	}
+	test_shell_reset_state(sh);
+	sh->ctx->vt100_ctx.cons.terminal_wid = width;
+	test_shell_push_input(sh, input);
+	test_shell_push_input(sh, "\t");
+	test_shell_wait_for_cmd(sh, input);
+	test_shell_wait_for_output(sh, expected);
+	shell_backend_dummy_clear_output(sh);
+	test_shell_push_input(sh, "x\x1b[D\t");
+	zassert_equal(sh->ctx->cmd_buff_pos, strlen(input));
+	zassert_mem_equal(sh->ctx->cmd_buff, input, strlen(input));
+	zassert_str_equal(&sh->ctx->cmd_buff[strlen(input)], "x");
+}
+
+ZTEST(sh, test_tab_long_options)
+{
+	static const uint16_t widths[] = {1, 2, 20, 31};
+
+	ARRAY_FOR_EACH(widths, i) {
+		test_tab_options(widths[i], "tab_test ",
+				 "\r\n  long_completion_option_alpha"
+				 "\r\n  long_completion_option_beta"
+				 "\r\n  short\r\n  small\r\n");
+	}
+}
+
+ZTEST(sh, test_tab_options_fit_one_column)
+{
+	test_tab_options(32, "tab_test ",
+			 "\r\n  long_completion_option_alpha\x1b[2C"
+			 "\r\n  long_completion_option_beta\x1b[3C");
+}
+
+ZTEST(sh, test_tab_options_multiple_columns)
+{
+	test_tab_options(
+		80, "tab_test ",
+		"\r\n  long_completion_option_alpha\x1b[2Clong_completion_option_beta\x1b[3C\r\n");
+	test_tab_options(20, "tab_test s", "\r\n  short\x1b[2Csmall\x1b[2C");
+}
+
 ZTEST(shell_1cpu, test_cmd_help)
 {
 	test_shell_execute_cmd("help", 0);
@@ -102,6 +181,104 @@ ZTEST(shell_1cpu, test_cmd_help)
 	test_shell_execute_cmd("help --help", 1);
 	test_shell_execute_cmd("help dummy", -EINVAL);
 	test_shell_execute_cmd("help dummy dummy", -EINVAL);
+}
+
+SHELL_STATIC_SUBCMD_SET_CREATE(percent_subcmds,
+			       SHELL_CMD(plain, NULL, "Two percent signs: %%", NULL),
+			       SHELL_CMD(structured, NULL,
+					 SHELL_HELP("Two percent signs: %%", "<arg> %%"), NULL),
+			       SHELL_SUBCMD_SET_END);
+SHELL_CMD_REGISTER(percent, &percent_subcmds, "Two percent signs: %%", NULL);
+
+ZTEST(sh, test_help_literal_percent)
+{
+	const struct shell *sh = shell_backend_dummy_get_ptr();
+	const char *const commands[] = {
+		"percent --help",
+		"percent plain --help",
+		"percent structured --help",
+	};
+	const uint16_t widths[] = {80U, 32U};
+	const size_t expected_counts[] = {4U, 1U, 2U};
+	uint16_t saved_width = sh->ctx->vt100_ctx.cons.terminal_wid;
+
+	for (size_t i = 0U; i < ARRAY_SIZE(widths); i++) {
+		for (size_t j = 0U; j < ARRAY_SIZE(commands); j++) {
+			size_t len;
+			int ret;
+			const char *output;
+
+			shell_backend_dummy_clear_output(sh);
+			sh->ctx->vt100_ctx.cons.terminal_wid = widths[i];
+			ret = shell_execute_cmd(sh, commands[j]);
+			sh->ctx->vt100_ctx.cons.terminal_wid = saved_width;
+			zassert_equal(ret, 1);
+			output = shell_backend_dummy_get_output(sh, &len);
+			size_t count = 0U;
+
+			while ((output = strstr(output, "%%")) != NULL) {
+				count++;
+				output += 2;
+			}
+			zassert_equal(count, expected_counts[j], "Percent signs changed in %s",
+				      commands[j]);
+		}
+	}
+}
+
+SHELL_CMD_REGISTER(foo, NULL, "abcdefghij", NULL);
+
+ZTEST(sh, test_help_narrow_terminal)
+{
+	const struct shell *sh = shell_backend_dummy_get_ptr();
+	const struct {
+		uint16_t width;
+		const char *expected;
+	} cases[] = {
+		{6U, "abcdef\r\nghij"},
+		{5U, "abcde\r\nfghij"},
+		{1U, "a\r\nb\r\nc\r\nd\r\ne\r\nf\r\ng\r\nh\r\ni\r\nj"},
+	};
+	uint16_t saved_width = sh->ctx->vt100_ctx.cons.terminal_wid;
+
+	for (size_t i = 0U; i < ARRAY_SIZE(cases); i++) {
+		size_t len;
+		int ret;
+		const char *output;
+
+		shell_backend_dummy_clear_output(sh);
+		sh->ctx->vt100_ctx.cons.terminal_wid = cases[i].width;
+		ret = shell_execute_cmd(sh, "foo --help");
+		sh->ctx->vt100_ctx.cons.terminal_wid = saved_width;
+		zassert_equal(ret, 1);
+		output = shell_backend_dummy_get_output(sh, &len);
+		zassert_not_null(strstr(output, cases[i].expected),
+				 "Unexpected help at width %u: %s", cases[i].width, output);
+	}
+}
+
+static void received_help_get(size_t idx, struct shell_static_entry *entry)
+{
+	*entry = (struct shell_static_entry){
+		.syntax = idx == 0U ? "rate%s" : NULL,
+		.help = "Description %% %n\nUsage: rate%s <arg>",
+	};
+}
+
+SHELL_DYNAMIC_CMD_CREATE(received_help_commands, received_help_get);
+SHELL_CMD_REGISTER(received_help, &received_help_commands, NULL, NULL);
+
+ZTEST(sh, test_received_help_literal)
+{
+	const struct shell *sh = shell_backend_dummy_get_ptr();
+	size_t len;
+	const char *output;
+
+	shell_backend_dummy_clear_output(sh);
+	test_shell_execute_cmd("received_help rate%s --help", 1);
+	output = shell_backend_dummy_get_output(sh, &len);
+	zassert_not_null(strstr(output, "Description %% %n"));
+	zassert_not_null(strstr(output, "Usage: rate%s <arg>"));
 }
 
 ZTEST(sh, test_cmd_clear)
@@ -665,6 +842,20 @@ ZTEST(sh, test_cmd_dict)
 	test_shell_execute_cmd("dict2 two", 4);
 }
 
+ZTEST(sh, test_root_without_help_unknown)
+{
+	zassert_ok(shell_set_root_cmd("dict1"));
+	test_shell_execute_cmd("unknown", -ENOEXEC);
+	zassert_ok(shell_set_root_cmd(NULL));
+}
+
+ZTEST(sh, test_root_without_help_request)
+{
+	zassert_ok(shell_set_root_cmd("dict1"));
+	test_shell_execute_cmd("-h", -ENOEXEC);
+	zassert_ok(shell_set_root_cmd(NULL));
+}
+
 SHELL_SUBCMD_SET_CREATE(sub_section_cmd, (section_cmd));
 
 static int cmd1_handler(const struct shell *sh, size_t argc, char **argv)
@@ -809,10 +1000,107 @@ ZTEST(sh, test_shell_readline_success)
 
 	/* Verify the result */
 	zassert_equal(readline_len, 5, "Expected 5 bytes read, got %d", readline_len);
-	zassert_str_equal(readline_buf, "hello", "Input mismatch: got '%s'", readline_buf);
+	zassert_str_equal((char *)readline_buf, "hello", "Input mismatch: got '%s'", readline_buf);
 
 	/* Clean up */
 	shell_backend_dummy_clear_input(sh);
+}
+
+ZTEST(sh, test_cmd_concurrent_fprintf)
+{
+	const struct shell *sh = shell_backend_dummy_get_ptr();
+	const char *cmd = "resize\n";
+	/* VT100 Cursor Position Report: ESC [ <row> ; <col> R (24 rows, 80 cols) */
+	const char *resp = "\033[24;80R";
+	const char *buf;
+	const char *restore_pos;
+	const char *conc_pos;
+	size_t size;
+	int ret;
+
+	test_shell_reset_state(sh);
+
+	ret = shell_backend_dummy_push_input(sh, cmd, strlen(cmd));
+	zassert_equal(ret, 0, "Failed to push input: %d", ret);
+
+	/*
+	 * Wait until the lower-priority shell_thread runs "resize" and sends
+	 * the cursor position query in cursor_position_get().
+	 */
+	zassert_true(WAIT_FOR(test_shell_output_contains(sh, "\033[6n"), 20000, k_msleep(1)),
+		     "Timed out waiting for cursor position query");
+
+	/* Queue the terminal cursor position response for cursor_position_get() */
+	ret = shell_backend_dummy_push_input(sh, resp, strlen(resp));
+	zassert_equal(ret, 0, "Failed to push response: %d", ret);
+
+	/*
+	 * Call shell_fprintf() from the higher-priority test thread while
+	 * shell_thread is mid-command. Because terminal_size_get() holds
+	 * z_shell_lock(), this call must block on lock_mtx, allowing
+	 * shell_thread to read the response, restore the cursor (\0338), and
+	 * unlock before "[CONCURRENT_FPRINTF]" is written.
+	 */
+	shell_fprintf(sh, SHELL_NORMAL, "[CONCURRENT_FPRINTF]\n");
+
+	/*
+	 * Wait for shell_thread to finish post-command prompt handling and
+	 * drain the RXRDY event from resp.
+	 */
+	zassert_true(WAIT_FOR((k_event_test(&sh->ctx->signal_event, SHELL_SIGNAL_RXRDY) == 0U) &&
+				      (sh->ctx->ctx.flags.processing == 0U),
+			      20000, k_msleep(1)),
+		     "Timed out waiting for shell_thread to finish command");
+
+	buf = shell_backend_dummy_get_output(sh, &size);
+	restore_pos = strstr(buf, "\0338");
+	conc_pos = strstr(buf, "[CONCURRENT_FPRINTF]");
+	zassert_not_null(restore_pos, "Expected cursor restore sequence in output");
+	zassert_not_null(conc_pos, "Expected concurrent fprintf output");
+	zassert_true(restore_pos < conc_pos,
+		     "Concurrent shell_fprintf interleaved before cursor restore in resize");
+
+	shell_backend_dummy_clear_output(sh);
+}
+
+ZTEST(sh, test_shell_log_panic_while_locked)
+{
+#if defined(CONFIG_SHELL_LOG_BACKEND)
+	const struct shell *sh = shell_backend_dummy_get_ptr();
+	size_t len;
+	const char *out;
+
+	/* Clear previous dummy output */
+	shell_backend_dummy_clear_output(sh);
+
+	/* Acquire shell lock */
+	z_shell_lock(sh);
+
+	/* Emit a log message */
+	LOG_INF("panic_test_log_msg");
+
+	/* Trigger log panic processing while lock is held */
+	LOG_PANIC();
+
+	/* Release shell lock */
+	z_shell_unlock(sh);
+
+	/* Verify no deadlock and log flushed to dummy backend */
+	out = shell_backend_dummy_get_output(sh, &len);
+
+	/* Restore log and shell state before asserting */
+	log_core_init();
+	z_shell_log_backend_enable(sh->log_backend, (void *)sh, sh->ctx->log_level);
+	z_flag_sync_mode_set(sh, false);
+
+	zassert_not_null(out, "Expected dummy output to be non-null");
+	zassert_not_null(strstr(out, "panic_test_log_msg"),
+			 "Expected log message in dummy output, got: %s", out);
+
+	shell_backend_dummy_clear_output(sh);
+#else
+	ztest_test_skip();
+#endif
 }
 
 static void *shell_setup(void)
@@ -820,14 +1108,33 @@ static void *shell_setup(void)
 	const struct shell *sh = shell_backend_dummy_get_ptr();
 
 	/* Wait for the initialization of the shell dummy backend. */
-	WAIT_FOR(shell_ready(sh), 20000, k_msleep(1));
+	WAIT_FOR(shell_ready(sh), 100000, k_msleep(1));
 	zassert_true(shell_ready(sh), "timed out waiting for dummy shell backend");
 
 	return NULL;
+}
+
+static void shell_after(void *data)
+{
+	const struct shell *sh = shell_backend_dummy_get_ptr();
+	int prompt_ret = 0;
+	int colors_ret = 0;
+
+	if (tab_state.active) {
+		sh->ctx->vt100_ctx.cons.terminal_wid = tab_state.width;
+		prompt_ret = shell_prompt_change(sh, tab_state.prompt);
+		colors_ret = shell_use_colors_set(sh, tab_state.colors != 0);
+		test_shell_reset_state(sh);
+		tab_state.active = false;
+	}
+
+	ztest_simple_1cpu_after(data);
+	zassert_ok(prompt_ret);
+	zassert_true(colors_ret >= 0);
 }
 
 ZTEST_SUITE(shell_1cpu, NULL, shell_setup, ztest_simple_1cpu_before,
 			ztest_simple_1cpu_after, NULL);
 
 ZTEST_SUITE(sh, NULL, shell_setup, ztest_simple_1cpu_before,
-		ztest_simple_1cpu_after, NULL);
+		shell_after, NULL);

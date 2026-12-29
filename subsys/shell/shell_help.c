@@ -29,6 +29,12 @@ static void formatted_text_print(const struct shell *sh, const char *str,
 		return;
 	}
 
+	/* Drop the margin when it leaves no room for text. */
+	if (terminal_offset >= sh->ctx->vt100_ctx.cons.terminal_wid) {
+		terminal_offset = 0U;
+		z_cursor_next_line_move(sh);
+	}
+
 	if (offset_first_line) {
 		z_shell_op_cursor_horiz_move(sh, terminal_offset);
 	}
@@ -66,7 +72,7 @@ static void formatted_text_print(const struct shell *sh, const char *str,
 			}
 
 			/* String will fit in one line. */
-			z_shell_raw_fprintf(sh->fprintf_ctx, str + offset);
+			z_shell_raw_fprintf(sh->fprintf_ctx, "%s", str + offset);
 
 			break;
 		}
@@ -145,7 +151,7 @@ static void formatted_structured_help_print(const struct shell *sh, const char *
 static void help_item_print(const struct shell *sh, const char *item_name,
 			    uint16_t item_name_width, const char *item_help)
 {
-	static const uint8_t tabulator[] = "  ";
+	static const char tabulator[] = "  ";
 	static const char sub_cmd_sep[] = ": "; /* subcommands separator */
 	const uint16_t offset = 2 * strlen(tabulator) + item_name_width + strlen(sub_cmd_sep);
 	const uint16_t item_name_len = z_shell_strlen(item_name);
@@ -210,7 +216,7 @@ void z_shell_help_subcmd_print(const struct shell *sh,
 	}
 
 	if (description != NULL) {
-		z_shell_fprintf(sh, SHELL_NORMAL, description);
+		z_shell_fprintf(sh, SHELL_NORMAL, "%s", description);
 	}
 
 	/* Printing subcommands and help string (if exists). */

@@ -76,10 +76,13 @@ struct net_buf *bt_hci_cmd_alloc(k_timeout_t timeout);
   * is desired, the bt_hci_cmd_send_sync() API should be used instead.
   *
   * @param opcode Command OpCode.
-  * @param buf    Command buffer or NULL (if no parameters).
+  * @param buf    Command buffer or NULL (if no parameters). The function takes
+  *               ownership of the buffer on every return, errors included.
   *
   * @return 0 on success (the command has been queued), negative errno value on failure.
-  * @retval -EHOSTDOWN The HCI transport is not open, i.e. Bluetooth is not enabled.
+  * @retval -EHOSTDOWN The HCI transport is not open (Bluetooth is not enabled), or the
+  *                    controller has stopped responding to commands.
+  * @retval -ENOTSUP The command is an LE command and the Controller does not support LE.
   */
 int bt_hci_cmd_send(uint16_t opcode, struct net_buf *buf);
 
@@ -97,7 +100,8 @@ int bt_hci_cmd_send(uint16_t opcode, struct net_buf *buf);
   * the response parameters.
   *
   * @param opcode Command OpCode.
-  * @param buf    Command buffer or NULL (if no parameters).
+  * @param buf    Command buffer or NULL (if no parameters). The function takes
+  *               ownership of the buffer on every return, errors included.
   * @param rsp    Place to store a reference to the command response. May
   *               be NULL if the caller is not interested in the response
   *               parameters. If non-NULL is passed the caller is responsible
@@ -105,7 +109,14 @@ int bt_hci_cmd_send(uint16_t opcode, struct net_buf *buf);
   *               it.
   *
   * @return 0 on success (the command completed), negative errno value on failure.
-  * @retval -EHOSTDOWN The HCI transport is not open, i.e. Bluetooth is not enabled.
+  * @retval -EHOSTDOWN The HCI transport is not open (Bluetooth is not enabled), or the
+  *                    controller has stopped responding to commands.
+  * @retval -ENOTSUP The command is an LE command and the Controller does not support LE.
+  * @retval -ETIMEDOUT The controller did not respond to the command. With
+  *                    @kconfig{CONFIG_BT_ASSERT} or @kconfig{CONFIG_ASSERT}, an
+  *                    assertion fails instead, except during bt_enable() when
+  *                    the controller has sent nothing at all.
+  * @retval -ENOBUFS The Host could not send the command in time.
   */
 int bt_hci_cmd_send_sync(uint16_t opcode, struct net_buf *buf,
 			 struct net_buf **rsp);

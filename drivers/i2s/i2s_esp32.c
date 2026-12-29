@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2024-2025 Espressif Systems (Shanghai) CO LTD
+ * Copyright (c) 2024-2026 Espressif Systems (Shanghai) CO LTD
  *
  * SPDX-License-Identifier: Apache-2.0
  */
@@ -19,11 +19,29 @@
 #include <esp_private/esp_clk_tree_common.h>
 #include <hal/i2s_hal.h>
 
-#if !SOC_GDMA_SUPPORTED
+#ifdef CONFIG_PM
+#include <zephyr/pm/policy.h>
+#endif /* CONFIG_PM */
+
+#if defined(CONFIG_SOC_FAMILY_ESPRESSIF_PM_POWER_DOWN_PERIPHERAL_IN_LIGHT_SLEEP) && \
+	defined(SOC_PAU_SUPPORTED)
+#define I2S_SLEEP_RETENTION_ENABLED 1
+#else
+#define I2S_SLEEP_RETENTION_ENABLED 0
+#endif
+
+#if I2S_SLEEP_RETENTION_ENABLED
+#include <hal/i2s_periph.h>
+#include <esp_private/sleep_retention.h>
+#endif /* I2S_SLEEP_RETENTION_ENABLED */
+
+#if SOC_GDMA_SUPPORTED
+#include <hal/gdma_channel.h>
+#else
 #include <soc/lldesc.h>
 #include <esp_memory_utils.h>
 #include <zephyr/drivers/interrupt_controller/intc_esp32.h>
-#endif /* !SOC_GDMA_SUPPORTED */
+#endif /* SOC_GDMA_SUPPORTED */
 
 #if SOC_GDMA_SUPPORTED && !DT_HAS_COMPAT_STATUS_OKAY(espressif_esp32_gdma)
 #error "DMA peripheral is not enabled!"
@@ -51,6 +69,21 @@ LOG_MODULE_REGISTER(i2s_esp32, CONFIG_I2S_LOG_LEVEL);
 #define I2S_ESP32_CLK_SRC I2S_CLK_SRC_DEFAULT
 #endif
 #define I2S_ESP32_DMA_BUFFER_MAX_SIZE 4092
+
+#define I2S_ESP32_PDM_TX_SUPPORTED (SOC_I2S_SUPPORTS_PCM2PDM && SOC_I2S_HW_VERSION_2)
+
+#if I2S_ESP32_PDM_TX_SUPPORTED
+/* PCM to PDM up-sampling filter ratio (fp/fs), BCLK and MCLK integer
+ * divider ranges, and high-pass cutoff in tenths of a hertz.
+ */
+#define I2S_ESP32_PDM_TX_UP_SAMPLE_FP    960U
+#define I2S_ESP32_PDM_TX_UP_SAMPLE_FS    480U
+#define I2S_ESP32_PDM_TX_BCLK_DIV_MIN    8U
+#define I2S_ESP32_PDM_TX_BCLK_DIV_MAX    64U
+#define I2S_ESP32_PDM_TX_MCLK_DIV_MIN    2U
+#define I2S_ESP32_PDM_TX_MCLK_DIV_MAX    (I2S_LL_CLK_FRAC_DIV_N_MAX - 1U)
+#define I2S_ESP32_PDM_TX_HP_CUTOFF_HZX10 355U
+#endif /* I2S_ESP32_PDM_TX_SUPPORTED */
 
 #define I2S_ESP32_NUM_INST_OK          DT_NUM_INST_STATUS_OKAY(espressif_esp32_i2s)
 #define I2S_ESP32_IS_DIR_INST_EN(i, d) DT_INST_DMAS_HAS_NAME(i, d) || DT_INST_IRQ_HAS_NAME(i, d)
@@ -107,6 +140,7 @@ struct i2s_esp32_cfg {
 	clock_control_subsys_t clock_subsys;
 	struct i2s_esp32_stream rx;
 	struct i2s_esp32_stream tx;
+	uint8_t pdm_tx_line_mode;
 };
 
 struct i2s_esp32_data {
@@ -114,9 +148,13 @@ struct i2s_esp32_data {
 	enum i2s_dir active_dir;
 	bool tx_stop_without_draining;
 	i2s_hal_clock_info_t clk_info;
+#ifdef CONFIG_PM
+	bool pm_lock_held;
+#endif /* CONFIG_PM */
 #if I2S_ESP32_IS_DIR_EN(tx)
 	struct k_timer tx_deferred_transfer_timer;
 	struct k_timer tx_fifo_drain_timer;
+	bool tx_fifo_draining;
 	const struct device *dev;
 #endif
 };
@@ -128,6 +166,49 @@ uint32_t i2s_esp32_get_source_clk_freq(i2s_clock_src_t clk_src)
 	esp_clk_tree_src_get_freq_hz(clk_src, ESP_CLK_TREE_SRC_FREQ_PRECISION_CACHED, &clk_freq);
 	return clk_freq;
 }
+
+#ifdef CONFIG_PM
+/* RX and TX share clocks, so the peripheral is idle only after both stop. */
+static bool IRAM_ATTR i2s_esp32_hw_busy(const struct device *dev)
+{
+	const struct i2s_esp32_cfg *dev_cfg = dev->config;
+
+#if I2S_ESP32_IS_DIR_EN(rx)
+	if (dev_cfg->rx.data != NULL && dev_cfg->rx.data->transferring) {
+		return true;
+	}
+#endif /* I2S_ESP32_IS_DIR_EN(rx) */
+
+#if I2S_ESP32_IS_DIR_EN(tx)
+	if (dev_cfg->tx.data != NULL && dev_cfg->tx.data->transferring) {
+		return true;
+	}
+	if (((struct i2s_esp32_data *)dev->data)->tx_fifo_draining) {
+		return true;
+	}
+#endif /* I2S_ESP32_IS_DIR_EN(tx) */
+
+	return false;
+}
+
+static void IRAM_ATTR i2s_esp32_pm_policy_sync_lock(const struct device *dev)
+{
+	struct i2s_esp32_data *dev_data = dev->data;
+	unsigned int key = irq_lock();
+	bool must_lock = i2s_esp32_hw_busy(dev) || dev_data->state == I2S_STATE_RUNNING ||
+			 dev_data->state == I2S_STATE_STOPPING;
+
+	if (must_lock && !dev_data->pm_lock_held) {
+		dev_data->pm_lock_held = true;
+		pm_policy_state_all_lock_get();
+	} else if (!must_lock && dev_data->pm_lock_held) {
+		dev_data->pm_lock_held = false;
+		pm_policy_state_all_lock_put();
+	}
+
+	irq_unlock(key);
+}
+#endif /* CONFIG_PM */
 
 static esp_err_t i2s_esp32_calculate_clock(const struct i2s_config *i2s_cfg, uint8_t channel_length,
 					   i2s_hal_clock_info_t *i2s_hal_clock_info)
@@ -250,6 +331,10 @@ static void IRAM_ATTR i2s_esp32_tx_fifo_drain_timeout(struct k_timer *timer)
 	if (dev_data->active_dir == I2S_DIR_TX || dev_data->active_dir == I2S_DIR_BOTH) {
 		i2s_hal_tx_stop(&dev_cfg->hal);
 	}
+	dev_data->tx_fifo_draining = false;
+#ifdef CONFIG_PM
+	i2s_esp32_pm_policy_sync_lock(dev);
+#endif /* CONFIG_PM */
 }
 #endif /* I2S_ESP32_IS_DIR_EN(tx) */
 
@@ -281,15 +366,19 @@ static void IRAM_ATTR i2s_esp32_stop_if_idle(const struct device *dev, bool disc
 
 	if (dev_data->active_dir == I2S_DIR_TX || dev_data->active_dir == I2S_DIR_BOTH) {
 		if (discard) {
+			dev_data->tx_fifo_draining = false;
 			k_timer_stop(&dev_data->tx_fifo_drain_timer);
 			i2s_hal_tx_stop(&dev_cfg->hal);
 		} else {
+			/* tx_start stays set until the FIFO drains. */
+			dev_data->tx_fifo_draining = true;
 			k_timer_start(&dev_data->tx_fifo_drain_timer,
 				      K_USEC(i2s_esp32_tx_fifo_drain_us(
 					      &dev_cfg->tx.data->i2s_cfg)),
 				      K_NO_WAIT);
 		}
 	} else if (dev_cfg->tx.data->configured) {
+		dev_data->tx_fifo_draining = false;
 		k_timer_stop(&dev_data->tx_fifo_drain_timer);
 		i2s_hal_tx_stop(&dev_cfg->hal);
 	}
@@ -349,6 +438,35 @@ static void IRAM_ATTR i2s_esp32_legacy_dma_quiesce(const struct device *dev)
 }
 #endif /* !SOC_GDMA_SUPPORTED */
 
+#if I2S_ESP32_IS_DIR_EN(tx)
+/*
+ * When set, tx_stop_en stops BCLK and WS while the TX FIFO is empty.
+ * v2 resets it to 1. v1 resets it to 0.
+ */
+static inline void i2s_esp32_set_tx_stop_en(const i2s_hal_context_t *hal, bool enable)
+{
+#if SOC_I2S_HW_VERSION_1
+	i2s_ll_tx_stop_on_fifo_empty(hal->dev, enable);
+#else
+	hal->dev->tx_conf.tx_stop_en = enable;
+#endif /* SOC_I2S_HW_VERSION_1 */
+}
+#endif /* I2S_ESP32_IS_DIR_EN(tx) */
+
+static void IRAM_ATTR i2s_esp32_set_state(const struct device *dev, enum i2s_state state)
+{
+	struct i2s_esp32_data *dev_data = dev->data;
+#ifdef CONFIG_PM
+	unsigned int key = irq_lock();
+#endif /* CONFIG_PM */
+
+	dev_data->state = state;
+#ifdef CONFIG_PM
+	i2s_esp32_pm_policy_sync_lock(dev);
+	irq_unlock(key);
+#endif /* CONFIG_PM */
+}
+
 #if I2S_ESP32_IS_DIR_EN(rx)
 
 #if SOC_GDMA_SUPPORTED
@@ -373,13 +491,13 @@ static void IRAM_ATTR i2s_esp32_rx_callback(void *arg)
 
 	if (stream->data->mem_block == NULL) {
 		LOG_DBG("RX mem_block NULL");
-		dev_data->state = I2S_STATE_ERROR;
+		i2s_esp32_set_state(dev, I2S_STATE_ERROR);
 		goto rx_disable;
 	}
 
 #if SOC_GDMA_SUPPORTED
 	if (status < 0) {
-		dev_data->state = I2S_STATE_ERROR;
+		i2s_esp32_set_state(dev, I2S_STATE_ERROR);
 		LOG_DBG("RX status bad: %d", status);
 		goto rx_disable;
 	}
@@ -408,7 +526,7 @@ static void IRAM_ATTR i2s_esp32_rx_callback(void *arg)
 		err = dma_reload(stream->conf->dma_dev, stream->conf->dma_channel, (uint32_t)NULL,
 				(uint32_t)dst, chunk_len);
 		if (err < 0) {
-			dev_data->state = I2S_STATE_ERROR;
+			i2s_esp32_set_state(dev, I2S_STATE_ERROR);
 			LOG_DBG("Failed to reload DMA channel: %" PRIu32,
 				stream->conf->dma_channel);
 			goto rx_disable;
@@ -418,7 +536,7 @@ static void IRAM_ATTR i2s_esp32_rx_callback(void *arg)
 
 		err = dma_start(stream->conf->dma_dev, stream->conf->dma_channel);
 		if (err < 0) {
-			dev_data->state = I2S_STATE_ERROR;
+			i2s_esp32_set_state(dev, I2S_STATE_ERROR);
 			LOG_DBG("Failed to start DMA channel: %" PRIu32, stream->conf->dma_channel);
 			goto rx_disable;
 		}
@@ -436,7 +554,7 @@ static void IRAM_ATTR i2s_esp32_rx_callback(void *arg)
 
 	err = k_msgq_put(&stream->data->queue, &item, K_NO_WAIT);
 	if (err < 0) {
-		dev_data->state = I2S_STATE_ERROR;
+		i2s_esp32_set_state(dev, I2S_STATE_ERROR);
 		LOG_DBG("RX queue full");
 		goto rx_disable;
 	}
@@ -448,7 +566,7 @@ static void IRAM_ATTR i2s_esp32_rx_callback(void *arg)
 	if (dev_data->state == I2S_STATE_STOPPING) {
 		if (dev_data->active_dir == I2S_DIR_RX ||
 		    (dev_data->active_dir == I2S_DIR_BOTH && !dev_cfg->tx.data->transferring)) {
-			dev_data->state = I2S_STATE_READY;
+			i2s_esp32_set_state(dev, I2S_STATE_READY);
 			discard = false;
 			goto rx_disable;
 		}
@@ -461,7 +579,7 @@ static void IRAM_ATTR i2s_esp32_rx_callback(void *arg)
 	err = k_mem_slab_alloc(stream->data->i2s_cfg.mem_slab, &stream->data->mem_block, K_NO_WAIT);
 	if (err < 0) {
 		LOG_DBG("RX failed to allocate memory from slab: %i:", err);
-		dev_data->state = I2S_STATE_ERROR;
+		i2s_esp32_set_state(dev, I2S_STATE_ERROR);
 		goto rx_disable;
 	}
 	stream->data->mem_block_len = stream->data->i2s_cfg.block_size;
@@ -471,7 +589,7 @@ static void IRAM_ATTR i2s_esp32_rx_callback(void *arg)
 		k_mem_slab_free(stream->data->i2s_cfg.mem_slab, stream->data->mem_block);
 		stream->data->mem_block = NULL;
 		stream->data->mem_block_len = 0;
-		dev_data->state = I2S_STATE_ERROR;
+		i2s_esp32_set_state(dev, I2S_STATE_ERROR);
 		LOG_DBG("Failed to restart RX transfer: %d", err);
 		goto rx_disable;
 	}
@@ -506,21 +624,6 @@ static void IRAM_ATTR i2s_esp32_rx_handler(void *arg)
 }
 
 #endif /* !SOC_GDMA_SUPPORTED */
-
-#if I2S_ESP32_IS_DIR_EN(tx)
-/*
- * When set, tx_stop_en stops BCLK and WS while the TX FIFO is empty.
- * v2 resets it to 1. v1 resets it to 0.
- */
-static void i2s_esp32_set_tx_stop_en(const i2s_hal_context_t *hal, bool enable)
-{
-#if SOC_I2S_HW_VERSION_1
-	i2s_ll_tx_stop_on_fifo_empty(hal->dev, enable);
-#else
-	hal->dev->tx_conf.tx_stop_en = enable;
-#endif /* SOC_I2S_HW_VERSION_1 */
-}
-#endif /* I2S_ESP32_IS_DIR_EN(tx) */
 
 static int i2s_esp32_rx_start_transfer(const struct device *dev)
 {
@@ -580,6 +683,9 @@ static int i2s_esp32_rx_start_transfer(const struct device *dev)
 #endif /* !SOC_GDMA_SUPPORTED */
 
 	stream->data->transferring = true;
+#ifdef CONFIG_PM
+	i2s_esp32_pm_policy_sync_lock(dev);
+#endif /* CONFIG_PM */
 
 	return 0;
 }
@@ -601,6 +707,7 @@ static int IRAM_ATTR i2s_esp32_rx_stop_transfer(const struct device *dev, bool d
 #else
 	err = 0;
 	esp_intr_disable(stream->data->irq_handle);
+	i2s_hal_rx_stop(hal);
 	i2s_hal_rx_stop_link(hal);
 	i2s_hal_rx_disable_intr(hal);
 	i2s_hal_clear_intr_status(hal, I2S_LL_RX_EVENT_MASK);
@@ -625,6 +732,9 @@ static int IRAM_ATTR i2s_esp32_rx_stop_transfer(const struct device *dev, bool d
 	i2s_esp32_legacy_dma_quiesce(dev);
 #endif /* SOC_GDMA_SUPPORTED */
 	i2s_esp32_stop_if_idle(dev, discard);
+#ifdef CONFIG_PM
+	i2s_esp32_pm_policy_sync_lock(dev);
+#endif /* CONFIG_PM */
 
 	return err;
 }
@@ -728,7 +838,7 @@ void IRAM_ATTR i2s_esp32_tx_compl_transfer(struct k_timer *timer)
 			if (dev_data->active_dir == I2S_DIR_TX ||
 			    (dev_data->active_dir == I2S_DIR_BOTH &&
 			     !dev_cfg->rx.data->transferring)) {
-				dev_data->state = I2S_STATE_READY;
+				i2s_esp32_set_state(dev, I2S_STATE_READY);
 			}
 			discard = false;
 			goto tx_disable;
@@ -737,7 +847,7 @@ void IRAM_ATTR i2s_esp32_tx_compl_transfer(struct k_timer *timer)
 
 	err = k_msgq_get(&stream->data->queue, &item, K_NO_WAIT);
 	if (err < 0) {
-		dev_data->state = I2S_STATE_ERROR;
+		i2s_esp32_set_state(dev, I2S_STATE_ERROR);
 		LOG_DBG("TX queue empty: %d", err);
 		goto tx_disable;
 	}
@@ -752,7 +862,7 @@ void IRAM_ATTR i2s_esp32_tx_compl_transfer(struct k_timer *timer)
 			stream->data->mem_block = NULL;
 			stream->data->mem_block_len = 0;
 		}
-		dev_data->state = I2S_STATE_ERROR;
+		i2s_esp32_set_state(dev, I2S_STATE_ERROR);
 		LOG_DBG("Failed to restart TX transfer: %d", err);
 		goto tx_disable;
 	}
@@ -796,7 +906,7 @@ static void IRAM_ATTR i2s_esp32_tx_callback(void *arg)
 
 	if (stream->data->mem_block == NULL) {
 		LOG_DBG("TX mem_block NULL");
-		dev_data->state = I2S_STATE_ERROR;
+		i2s_esp32_set_state(dev, I2S_STATE_ERROR);
 		goto tx_disable;
 	}
 
@@ -806,7 +916,7 @@ static void IRAM_ATTR i2s_esp32_tx_callback(void *arg)
 		 * proof that GDMA has released the buffer. No stop barrier runs
 		 * before this callback on the EOF-only TX path.
 		 */
-		dev_data->state = I2S_STATE_ERROR;
+		i2s_esp32_set_state(dev, I2S_STATE_ERROR);
 		LOG_DBG("TX bad status: %d", status);
 		goto tx_disable;
 	}
@@ -940,6 +1050,9 @@ static int i2s_esp32_tx_start_transfer(const struct device *dev)
 #endif /* !SOC_GDMA_SUPPORTED */
 
 	stream->data->transferring = true;
+#ifdef CONFIG_PM
+	i2s_esp32_pm_policy_sync_lock(dev);
+#endif /* CONFIG_PM */
 
 #if SOC_GDMA_SUPPORTED
 	/* Locked against the callback restarting with the same block */
@@ -1001,6 +1114,9 @@ static int IRAM_ATTR i2s_esp32_tx_stop_transfer(const struct device *dev, bool d
 	i2s_esp32_legacy_dma_quiesce(dev);
 #endif /* SOC_GDMA_SUPPORTED */
 	i2s_esp32_stop_if_idle(dev, discard);
+#ifdef CONFIG_PM
+	i2s_esp32_pm_policy_sync_lock(dev);
+#endif /* CONFIG_PM */
 
 	return err;
 }
@@ -1137,7 +1253,12 @@ int IRAM_ATTR i2s_esp32_config_dma(const struct device *dev, enum i2s_dir dir,
 #endif /* I2S_ESP32_IS_DIR_EN(tx) */
 	}
 	dma_cfg.user_data = (void *)dev;
+#if defined(SOC_GDMA_TRIG_PERIPH_I2S1CH0)
+	dma_cfg.dma_slot =
+		(dev_cfg->unit == 0) ? SOC_GDMA_TRIG_PERIPH_I2S0CH0 : SOC_GDMA_TRIG_PERIPH_I2S1CH0;
+#else
 	dma_cfg.dma_slot = ESP_GDMA_TRIG_PERIPH_I2S0 + dev_cfg->unit;
+#endif
 	dma_cfg.block_count = 1;
 	dma_cfg.head_block = &dma_blk;
 
@@ -1376,9 +1497,58 @@ static int IRAM_ATTR i2s_esp32_restart_dma(const struct device *dev, enum i2s_di
 	return 0;
 }
 
+#if I2S_SLEEP_RETENTION_ENABLED
+static esp_err_t i2s_esp32_create_sleep_retention_cb(void *arg)
+{
+	uint32_t unit = (uint32_t)(uintptr_t)arg;
+
+	return sleep_retention_entries_create(i2s_reg_retention_info[unit].entry_array,
+					      i2s_reg_retention_info[unit].array_size,
+					      REGDMA_LINK_PRI_I2S,
+					      i2s_reg_retention_info[unit].retention_module);
+}
+
+static int i2s_esp32_sleep_retention_init(uint32_t unit)
+{
+	sleep_retention_module_t module = i2s_reg_retention_info[unit].retention_module;
+	sleep_retention_module_init_param_t init_param = {
+		.cbs = {.create = {.handle = i2s_esp32_create_sleep_retention_cb,
+				   .arg = (void *)(uintptr_t)unit}},
+		.depends = RETENTION_MODULE_BITMAP_INIT(CLOCK_SYSTEM),
+		.attribute = SLEEP_RETENTION_MODULE_ATTR_ATTACH};
+	esp_err_t err;
+
+	err = sleep_retention_module_init(module, &init_param);
+	if (err != ESP_OK) {
+		goto fail;
+	}
+
+	err = sleep_retention_module_allocate(module);
+	if (err != ESP_OK) {
+		sleep_retention_module_deinit(module);
+		goto fail;
+	}
+
+	err = sleep_retention_module_attach(module);
+	if (err != ESP_OK) {
+		sleep_retention_module_free(module);
+		sleep_retention_module_deinit(module);
+		goto fail;
+	}
+
+	return 0;
+
+fail:
+	LOG_ERR("I2S%u sleep retention init failed (%d)", (unsigned int)unit, err);
+	return -EIO;
+}
+#endif /* I2S_SLEEP_RETENTION_ENABLED */
+
 static int i2s_esp32_initialize(const struct device *dev)
 {
+#if I2S_ESP32_IS_DIR_EN(tx)
 	struct i2s_esp32_data *dev_data = dev->data;
+#endif /* I2S_ESP32_IS_DIR_EN(tx) */
 	const struct i2s_esp32_cfg *dev_cfg = dev->config;
 	const struct device *clk_dev = dev_cfg->clock_dev;
 	const struct i2s_esp32_stream *stream;
@@ -1479,7 +1649,16 @@ static int i2s_esp32_initialize(const struct device *dev)
 	i2s_ll_clear_intr_status(hal->dev, I2S_INTR_MAX);
 #endif /* !SOC_GDMA_SUPPORTED */
 
-	dev_data->state = I2S_STATE_NOT_READY;
+	i2s_esp32_set_state(dev, I2S_STATE_NOT_READY);
+
+#if I2S_SLEEP_RETENTION_ENABLED
+	if (dev_cfg->unit < I2S_LL_GET(INST_NUM)) {
+		err = i2s_esp32_sleep_retention_init(dev_cfg->unit);
+		if (err < 0) {
+			return err;
+		}
+	}
+#endif /* I2S_SLEEP_RETENTION_ENABLED */
 
 	LOG_DBG("%s initialized", dev->name);
 
@@ -1576,6 +1755,66 @@ static int i2s_esp32_config_check(const struct device *dev, enum i2s_dir dir,
 
 	data_format = i2s_cfg->format & I2S_FMT_DATA_FORMAT_MASK;
 
+	if (data_format == I2S_FMT_DATA_FORMAT_PDM) {
+#if I2S_ESP32_PDM_TX_SUPPORTED
+		if (dir != I2S_DIR_TX || !i2s_ll_is_pcm2pdm_supported(dev_cfg->unit)) {
+			LOG_DBG("PDM is only supported for TX on I2S0");
+			return -EINVAL;
+		}
+
+		if (dev_cfg->rx.data != NULL && dev_cfg->rx.data->configured) {
+			LOG_DBG("PDM TX cannot share the clocks with RX");
+			return -EINVAL;
+		}
+
+		if (i2s_cfg->word_size != 16) {
+			LOG_DBG("PDM TX only supports 16-bit samples");
+			return -EINVAL;
+		}
+
+		if (i2s_cfg->channels != 1 && i2s_cfg->channels != 2) {
+			LOG_DBG("PDM TX supports 1 or 2 channels");
+			return -EINVAL;
+		}
+
+		if ((dev_cfg->pdm_tx_line_mode == I2S_PDM_TX_ONE_LINE_DAC &&
+		     i2s_cfg->channels != 1) ||
+		    (dev_cfg->pdm_tx_line_mode == I2S_PDM_TX_TWO_LINE_DAC &&
+		     i2s_cfg->channels != 2)) {
+			LOG_DBG("%u channels not supported in PDM TX line mode %u",
+				i2s_cfg->channels, dev_cfg->pdm_tx_line_mode);
+			return -EINVAL;
+		}
+
+		if ((i2s_cfg->options & (I2S_OPT_FRAME_CLK_TARGET | I2S_OPT_BIT_CLK_TARGET)) != 0) {
+			LOG_DBG("PDM TX only supports controller mode");
+			return -EINVAL;
+		}
+
+		if ((i2s_cfg->options & (I2S_OPT_LOOPBACK | I2S_OPT_PINGPONG)) != 0) {
+			LOG_DBG("Unsupported option: 0x%x", (unsigned int)i2s_cfg->options);
+			return -EINVAL;
+		}
+
+		if ((i2s_cfg->format & (I2S_FMT_DATA_ORDER_LSB | I2S_FMT_CLK_FORMAT_MASK)) != 0) {
+			LOG_DBG("Unsupported PDM TX format: 0x%x", (unsigned int)i2s_cfg->format);
+			return -EINVAL;
+		}
+
+		return 0;
+#else
+		LOG_DBG("PDM format not supported");
+		return -EINVAL;
+#endif /* I2S_ESP32_PDM_TX_SUPPORTED */
+	}
+
+	if (dir == I2S_DIR_RX && dev_cfg->tx.data != NULL && dev_cfg->tx.data->configured &&
+	    (dev_cfg->tx.data->i2s_cfg.format & I2S_FMT_DATA_FORMAT_MASK) ==
+		    I2S_FMT_DATA_FORMAT_PDM) {
+		LOG_DBG("RX cannot share the clocks with PDM TX");
+		return -EINVAL;
+	}
+
 	if (data_format != I2S_FMT_DATA_FORMAT_I2S &&
 	    data_format != I2S_FMT_DATA_FORMAT_LEFT_JUSTIFIED &&
 	    data_format != I2S_FMT_DATA_FORMAT_RIGHT_JUSTIFIED) {
@@ -1613,10 +1852,102 @@ static int i2s_esp32_config_check(const struct device *dev, enum i2s_dir dir,
 	return 0;
 }
 
+#if I2S_ESP32_PDM_TX_SUPPORTED
+static int i2s_esp32_pdm_tx_configure(const struct device *dev, const struct i2s_config *i2s_cfg)
+{
+	struct i2s_esp32_data *dev_data = dev->data;
+	const struct i2s_esp32_cfg *dev_cfg = dev->config;
+	i2s_hal_context_t *hal = (i2s_hal_context_t *)&(dev_cfg->hal);
+	bool is_mono = i2s_cfg->channels == 1U;
+	i2s_hal_slot_config_t slot_cfg = {0};
+	i2s_hal_clock_info_t clk_info = {0};
+	uint64_t best_div = 0U;
+	uint32_t up_fs;
+	uint64_t bclk;
+
+	/* Use the largest product of integer MCLK and BCLK dividers that keeps
+	 * BCLK at or above the nominal rate, then trim the up-sampling ratio
+	 * to the remaining clock error.
+	 */
+	bclk = (uint64_t)i2s_cfg->frame_clk_freq * I2S_LL_PDM_BCK_FACTOR *
+	       (I2S_ESP32_PDM_TX_UP_SAMPLE_FP / I2S_ESP32_PDM_TX_UP_SAMPLE_FS);
+	clk_info.sclk = i2s_esp32_get_source_clk_freq(I2S_ESP32_CLK_SRC);
+
+	for (uint32_t bclk_div = I2S_ESP32_PDM_TX_BCLK_DIV_MIN;
+	     bclk_div <= I2S_ESP32_PDM_TX_BCLK_DIV_MAX; bclk_div++) {
+		uint64_t mclk_div = clk_info.sclk / (bclk * bclk_div);
+
+		if (mclk_div < I2S_ESP32_PDM_TX_MCLK_DIV_MIN) {
+			break;
+		}
+
+		mclk_div = MIN(mclk_div, I2S_ESP32_PDM_TX_MCLK_DIV_MAX);
+		if (mclk_div * bclk_div > best_div) {
+			best_div = mclk_div * bclk_div;
+			clk_info.bclk_div = bclk_div;
+			clk_info.mclk_div = (uint32_t)mclk_div;
+		}
+	}
+
+	up_fs = (best_div == 0U) ? 0U
+				 : (uint32_t)((I2S_ESP32_PDM_TX_UP_SAMPLE_FS * best_div * bclk +
+					       clk_info.sclk / 2U) /
+					      clk_info.sclk);
+	if (up_fs <= I2S_ESP32_PDM_TX_UP_SAMPLE_FS / 2U) {
+		LOG_DBG("PDM TX sample rate %u out of range", i2s_cfg->frame_clk_freq);
+		return -EINVAL;
+	}
+
+	clk_info.mclk = clk_info.sclk / clk_info.mclk_div;
+	clk_info.bclk = clk_info.mclk / clk_info.bclk_div;
+
+	slot_cfg.data_bit_width = I2S_DATA_BIT_WIDTH_16BIT;
+	slot_cfg.slot_bit_width = I2S_SLOT_BIT_WIDTH_AUTO;
+	slot_cfg.slot_mode = is_mono ? I2S_SLOT_MODE_MONO : I2S_SLOT_MODE_STEREO;
+	slot_cfg.pdm_tx.data_fmt = I2S_PDM_DATA_FMT_PCM;
+	slot_cfg.pdm_tx.sd_prescale = 0U;
+	slot_cfg.pdm_tx.sd_scale = I2S_PDM_SIG_SCALING_MUL_1;
+	slot_cfg.pdm_tx.lp_scale = I2S_PDM_SIG_SCALING_MUL_1;
+	slot_cfg.pdm_tx.sinc_scale = I2S_PDM_SIG_SCALING_MUL_1;
+	if (dev_cfg->pdm_tx_line_mode != UINT8_MAX) {
+		slot_cfg.pdm_tx.line_mode = (i2s_pdm_tx_line_mode_t)dev_cfg->pdm_tx_line_mode;
+	} else {
+		slot_cfg.pdm_tx.line_mode =
+			is_mono ? I2S_PDM_TX_ONE_LINE_DAC : I2S_PDM_TX_ONE_LINE_CODEC;
+	}
+	slot_cfg.pdm_tx.hp_scale = slot_cfg.pdm_tx.line_mode == I2S_PDM_TX_ONE_LINE_CODEC
+					   ? I2S_PDM_SIG_SCALING_DIV_2
+					   : I2S_PDM_SIG_SCALING_MUL_1;
+	slot_cfg.pdm_tx.hp_en = true;
+	slot_cfg.pdm_tx.hp_cut_off_freq_hzx10 = I2S_ESP32_PDM_TX_HP_CUTOFF_HZX10;
+	slot_cfg.pdm_tx.sd_dither = 0U;
+	slot_cfg.pdm_tx.sd_dither2 = 1U;
+
+	i2s_hal_pdm_set_tx_slot(hal, false, &slot_cfg);
+	i2s_ll_tx_set_bit_order(hal->dev, false);
+	i2s_ll_tx_enable_left_align(hal->dev, true);
+	i2s_ll_tx_enable_big_endian(hal->dev, false);
+
+	i2s_ll_tx_set_pdm_fpfs(hal->dev, I2S_ESP32_PDM_TX_UP_SAMPLE_FP, up_fs);
+	i2s_ll_tx_set_pdm_over_sample_ratio(hal->dev, I2S_ESP32_PDM_TX_UP_SAMPLE_FP / up_fs);
+	i2s_hal_set_tx_clock(hal, &clk_info, I2S_ESP32_CLK_SRC, NULL);
+	i2s_ll_tx_set_raw_clk_div(hal->dev, clk_info.mclk_div, 1U, 1U, 0U, 0U);
+
+	i2s_hal_pdm_enable_tx_channel(hal, true);
+	i2s_ll_share_bck_ws(hal->dev, false);
+
+	memcpy(&dev_cfg->tx.data->i2s_cfg, i2s_cfg, sizeof(struct i2s_config));
+	dev_cfg->tx.data->configured = true;
+
+	dev_data->state = I2S_STATE_READY;
+
+	return 0;
+}
+#endif /* I2S_ESP32_PDM_TX_SUPPORTED */
+
 static int i2s_esp32_configure(const struct device *dev, enum i2s_dir dir,
 			       const struct i2s_config *i2s_cfg)
 {
-	struct i2s_esp32_data *dev_data = dev->data;
 	const struct i2s_esp32_cfg *dev_cfg = dev->config;
 	const struct i2s_esp32_stream *stream;
 	i2s_hal_slot_config_t slot_cfg = {0};
@@ -1642,13 +1973,19 @@ static int i2s_esp32_configure(const struct device *dev, enum i2s_dir dir,
 
 #if I2S_ESP32_IS_DIR_EN(tx)
 		if (dir == I2S_DIR_TX || dir == I2S_DIR_BOTH) {
+			struct i2s_esp32_data *dev_data = dev->data;
+
 			stream = &dev_cfg->tx;
 			memset(&stream->data->i2s_cfg, 0, sizeof(struct i2s_config));
 			stream->data->configured = false;
+			/* The FIFO drain leaves the TX unit running after the stream is ready. */
+			dev_data->tx_fifo_draining = false;
+			k_timer_stop(&dev_data->tx_fifo_drain_timer);
+			i2s_hal_tx_stop(&dev_cfg->hal);
 		}
 #endif /* I2S_ESP32_IS_DIR_EN(tx) */
 
-		dev_data->state = I2S_STATE_NOT_READY;
+		i2s_esp32_set_state(dev, I2S_STATE_NOT_READY);
 
 		return 0;
 	}
@@ -1665,6 +2002,12 @@ static int i2s_esp32_configure(const struct device *dev, enum i2s_dir dir,
 	}
 
 	data_format = i2s_cfg->format & I2S_FMT_DATA_FORMAT_MASK;
+
+#if I2S_ESP32_PDM_TX_SUPPORTED
+	if (data_format == I2S_FMT_DATA_FORMAT_PDM) {
+		return i2s_esp32_pdm_tx_configure(dev, i2s_cfg);
+	}
+#endif /* I2S_ESP32_PDM_TX_SUPPORTED */
 
 	slot_cfg.data_bit_width = i2s_cfg->word_size;
 	slot_cfg.slot_mode = I2S_SLOT_MODE_STEREO;
@@ -1729,6 +2072,9 @@ static int i2s_esp32_configure(const struct device *dev, enum i2s_dir dir,
 #if I2S_ESP32_IS_DIR_EN(tx)
 	if (dir == I2S_DIR_TX || dir == I2S_DIR_BOTH) {
 		i2s_hal_std_set_tx_slot(hal, is_target, &slot_cfg);
+#if I2S_ESP32_PDM_TX_SUPPORTED
+		i2s_ll_tx_set_pdm_chan_mod(hal->dev, 0U);
+#endif /* I2S_ESP32_PDM_TX_SUPPORTED */
 		i2s_hal_set_tx_clock(hal, &i2s_hal_clock_info, I2S_ESP32_CLK_SRC, NULL);
 		i2s_ll_tx_enable_std(hal->dev);
 
@@ -1745,7 +2091,7 @@ static int i2s_esp32_configure(const struct device *dev, enum i2s_dir dir,
 		i2s_ll_share_bck_ws(hal->dev, false);
 	}
 
-	dev_data->state = I2S_STATE_READY;
+	i2s_esp32_set_state(dev, I2S_STATE_READY);
 
 	return 0;
 }
@@ -1895,6 +2241,7 @@ static int i2s_esp32_trigger(const struct device *dev, enum i2s_dir dir, enum i2
 		dev_data->tx_stop_without_draining = true;
 #if I2S_ESP32_IS_DIR_EN(tx)
 		k_timer_stop(&dev_data->tx_fifo_drain_timer);
+		dev_data->tx_fifo_draining = false;
 #endif /* I2S_ESP32_IS_DIR_EN(tx) */
 		err = i2s_esp32_start_transfer(dev, dir);
 		if (err < 0) {
@@ -1903,7 +2250,7 @@ static int i2s_esp32_trigger(const struct device *dev, enum i2s_dir dir, enum i2
 			irq_unlock(key);
 			return -EIO;
 		}
-		dev_data->state = I2S_STATE_RUNNING;
+		i2s_esp32_set_state(dev, I2S_STATE_RUNNING);
 		break;
 	case I2S_TRIGGER_STOP:
 		__fallthrough;
@@ -1929,9 +2276,9 @@ static int i2s_esp32_trigger(const struct device *dev, enum i2s_dir dir, enum i2
 				}
 			}
 #endif /* I2S_ESP32_IS_DIR_EN(tx) */
-			dev_data->state = I2S_STATE_STOPPING;
+			i2s_esp32_set_state(dev, I2S_STATE_STOPPING);
 		} else {
-			dev_data->state = I2S_STATE_READY;
+			i2s_esp32_set_state(dev, I2S_STATE_READY);
 		}
 		break;
 	case I2S_TRIGGER_DROP:
@@ -1945,23 +2292,23 @@ static int i2s_esp32_trigger(const struct device *dev, enum i2s_dir dir, enum i2
 		err = i2s_esp32_stop_transfer(dev, dir, true);
 		i2s_esp32_queue_drop(dev, dir);
 		if (err < 0) {
-			dev_data->state = I2S_STATE_ERROR;
+			i2s_esp32_set_state(dev, I2S_STATE_ERROR);
 			irq_unlock(key);
 			return -EIO;
 		}
-		dev_data->state = I2S_STATE_READY;
+		i2s_esp32_set_state(dev, I2S_STATE_READY);
 		break;
 	case I2S_TRIGGER_PREPARE:
 		err = i2s_esp32_stop_transfer(dev, dev_data->active_dir, true);
 		if (err < 0) {
 			LOG_DBG("PREPARE - stop transfer failed: %d", err);
-			dev_data->state = I2S_STATE_ERROR;
+			i2s_esp32_set_state(dev, I2S_STATE_ERROR);
 			irq_unlock(key);
 			return -EIO;
 		}
 
 		i2s_esp32_queue_drop(dev, dir);
-		dev_data->state = I2S_STATE_READY;
+		i2s_esp32_set_state(dev, I2S_STATE_READY);
 		break;
 	default:
 		LOG_DBG("Unsupported trigger command: %d", (int)cmd);
@@ -2184,6 +2531,7 @@ static DEVICE_API(i2s, i2s_esp32_driver_api) = {
 		.clock_subsys = (clock_control_subsys_t)DT_INST_CLOCKS_CELL(index, offset),        \
 		I2S_ESP32_STREAM_INIT(index, rx),                                                  \
 		I2S_ESP32_STREAM_INIT(index, tx),                                                  \
+		.pdm_tx_line_mode = DT_INST_ENUM_IDX_OR(index, pdm_tx_line_mode, UINT8_MAX),       \
 	};                                                                                         \
                                                                                                    \
 	DEVICE_DT_INST_DEFINE(index, &i2s_esp32_initialize, NULL, &i2s_esp32_data_##index,         \

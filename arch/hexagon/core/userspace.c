@@ -22,6 +22,9 @@ LOG_MODULE_DECLARE(os, CONFIG_KERNEL_LOG_LEVEL);
 
 #ifdef CONFIG_USERSPACE
 
+/* Unused-stack fill byte that z_stack_space_get() counts */
+#define STACK_FILL_BYTE 0xaa
+
 /*
  * Defined near the arch_mem_domain_* hooks below. Called from here,
  * switch.S, and event_handlers.S.
@@ -190,6 +193,15 @@ void arch_user_mode_enter(k_thread_entry_t user_entry, void *p1, void *p2, void 
 	struct k_thread *thread = k_sched_current_thread_query();
 
 	/*
+	 * Events taken from user mode run on priv_stack, so the user stack
+	 * never needs its reserved area. Hand it back to the stack buffer:
+	 * the map rounds the stack to whole pages, so leaving it out of
+	 * stack_info would not keep user mode out of it anyway.
+	 */
+	thread->stack_info.start -= K_THREAD_STACK_RESERVED;
+	thread->stack_info.size += K_THREAD_STACK_RESERVED;
+
+	/*
 	 * stack_info.delta reserves the TLS block at the top of the stack
 	 * buffer; without subtracting it, user_sp would land inside the TLS
 	 * block arch_tls_stack_setup() just populated.
@@ -215,6 +227,12 @@ void arch_user_mode_enter(k_thread_entry_t user_entry, void *p1, void *p2, void 
 	uintptr_t kernel_sp = ROUND_DOWN((uintptr_t)thread->arch.priv_stack +
 					 sizeof(thread->arch.priv_stack),
 					 ARCH_STACK_PTR_ALIGN);
+
+	/* Unused until the first event from user mode */
+	if (IS_ENABLED(CONFIG_INIT_STACKS)) {
+		(void)memset(thread->arch.priv_stack, STACK_FILL_BYTE,
+			     sizeof(thread->arch.priv_stack));
+	}
 
 	/*
 	 * Zero only the unused portion below the live C call chain, on this
@@ -669,6 +687,23 @@ void z_hexagon_mem_domain_switch(void)
 
 	thread->arch.map_stale = 0;
 	hexagon_map_thread = thread;
+}
+
+int arch_thread_priv_stack_space_get(const struct k_thread *thread, size_t *stack_size,
+				     size_t *unused_ptr)
+{
+	if (!IS_ENABLED(CONFIG_INIT_STACKS) || !IS_ENABLED(CONFIG_THREAD_STACK_INFO)) {
+		/* Lets the linker drop z_stack_space_get(), see #98491 */
+		return -EINVAL;
+	}
+
+	if (!k_thread_is_user_thread(thread)) {
+		return -EINVAL;
+	}
+
+	*stack_size = sizeof(thread->arch.priv_stack);
+
+	return z_stack_space_get(thread->arch.priv_stack, *stack_size, unused_ptr);
 }
 
 #endif /* CONFIG_USERSPACE */

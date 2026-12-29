@@ -896,11 +896,67 @@ ZTEST(dhcpv4_server_tests, test_rebind)
 	test_pkt_free();
 }
 
+/* RFC 2131 4.3.1: the server returns the lease a client requests only if it is
+ * acceptable to local policy. Verify that the offer and every ACK grant the
+ * configured lease time when the client asks for a longer one.
+ */
+ZTEST(dhcpv4_server_tests, test_longer_lease_request)
+{
+	test_ctx.lease_time = CONFIG_NET_DHCPV4_SERVER_ADDR_LEASE_TIME + 1;
+
+	client_send_discover();
+	verify_offer(false);
+	verify_lease_count(1, 0, 0);
+	test_pkt_free();
+
+	client_send_request_solicit();
+	verify_ack(false, false);
+	verify_lease_count(0, 1, 0);
+	test_pkt_free();
+
+	client_send_request_renew();
+	verify_ack(false, true);
+	verify_lease_count(0, 1, 0);
+	test_pkt_free();
+
+	client_send_request_rebind();
+	verify_ack(false, true);
+	verify_lease_count(0, 1, 0);
+	test_pkt_free();
+}
+
 /* Verify that the DHCP server lease expires after the lease timeout. */
 ZTEST(dhcpv4_server_tests, test_expiry)
 {
 	test_ctx.lease_time = 1;
 	client_get_lease(true);
+
+	/* Add extra 50ms to avoid race. */
+	k_msleep(1000 + 50);
+	verify_lease_count(0, 0, 0);
+}
+
+/* The shortest lease whose length in milliseconds takes more than 32 bits.
+ * Counted in 32 bits it comes out as 704 ms.
+ */
+#define LONG_LEASE_TIME 4294968
+
+/* RFC 2132 9.2: a lease is a 32-bit count of seconds, so one that takes more
+ * than 32 bits in milliseconds has to last its full length too.
+ */
+ZTEST(dhcpv4_server_tests, test_long_lease_expiry)
+{
+	/* The test sleeps for the whole lease, about 50 days, so it only runs
+	 * where idle time passes at once.
+	 */
+	Z_TEST_SKIP_IFNDEF(CONFIG_BOARD_NATIVE_SIM);
+	Z_TEST_SKIP_IFDEF(CONFIG_NATIVE_SIM_SLOWDOWN_TO_REAL_TIME);
+
+	test_ctx.lease_time = LONG_LEASE_TIME;
+	client_get_lease(true);
+
+	k_sleep(K_MSEC((int64_t)LONG_LEASE_TIME * MSEC_PER_SEC - 1000));
+	verify_lease_count(0, 1, 0);
 
 	/* Add extra 50ms to avoid race. */
 	k_msleep(1000 + 50);
@@ -1044,6 +1100,182 @@ ZTEST(dhcpv4_server_tests, test_icmp_probe)
 			  test_ctx.declined_ip.s_addr,
 			  "DHCPv4 srever offered conflicted address");
 	verify_address_after_probe();
+}
+
+#define STOPPER_STACK_SIZE 2048
+
+static K_THREAD_STACK_DEFINE(stopper_stack, STOPPER_STACK_SIZE);
+static struct k_thread stopper_thread;
+static K_SEM_DEFINE(stopper_go, 0, 1);
+static K_SEM_DEFINE(stopper_done, 0, 1);
+static int stopper_ret;
+
+static void stopper_fn(void *p1, void *p2, void *p3)
+{
+	ARG_UNUSED(p1);
+	ARG_UNUSED(p2);
+	ARG_UNUSED(p3);
+
+	k_sem_take(&stopper_go, K_FOREVER);
+	stopper_ret = net_dhcpv4_server_stop(test_ctx.iface);
+	k_sem_give(&stopper_done);
+}
+
+static void hold_lock_until_timer_blocked_cb(struct net_if *iface,
+					     struct dhcpv4_addr_slot *lease,
+					     void *user_data)
+{
+	ARG_UNUSED(iface);
+	ARG_UNUSED(lease);
+	ARG_UNUSED(user_data);
+
+	/* The lease expires while the server lock is held here, so the lease
+	 * timer handler blocks on the lock.
+	 */
+	k_msleep(1000 + 100);
+
+	/* The stopper has a higher priority than the work queue, so it gets the
+	 * lock before the timer handler once the lock is released.
+	 */
+	k_sem_give(&stopper_go);
+	k_msleep(100);
+}
+
+/* Verify that stopping the server does not hang when the lease timer handler
+ * is waiting for the server lock.
+ */
+ZTEST(dhcpv4_server_tests, test_stop_with_timer_handler_waiting)
+{
+	struct test_lease_count count;
+	int ret;
+
+	test_ctx.lease_time = 1;
+	client_get_lease(true);
+
+	k_sem_reset(&stopper_go);
+	k_sem_reset(&stopper_done);
+	stopper_ret = -EINPROGRESS;
+
+	k_thread_create(&stopper_thread, stopper_stack,
+			K_THREAD_STACK_SIZEOF(stopper_stack), stopper_fn,
+			NULL, NULL, NULL, K_PRIO_COOP(0), 0, K_NO_WAIT);
+
+	ret = net_dhcpv4_server_foreach_lease(test_ctx.iface,
+					      hold_lock_until_timer_blocked_cb,
+					      NULL);
+	zassert_ok(ret, "Failed to iterate leases");
+
+	ret = k_sem_take(&stopper_done, K_SECONDS(5));
+	zassert_ok(ret, "Server stop did not complete");
+	zexpect_ok(stopper_ret, "Server stop failed");
+
+	ret = k_thread_join(&stopper_thread, K_SECONDS(1));
+	zexpect_ok(ret, "Stopper thread did not exit");
+
+	ret = net_dhcpv4_server_foreach_lease(test_ctx.iface, lease_count_cb,
+					      &count);
+	zexpect_equal(ret, -ENOENT, "Server still running after stop");
+
+	/* The slot can be used again after the stop. */
+	ret = net_dhcpv4_server_start(test_ctx.iface, &test_base_addr);
+	zexpect_ok(ret, "Failed to restart server");
+}
+
+static void inject_icmp_echo_reply(void)
+{
+	struct net_icmpv4_echo_req echo = { 0 };
+	struct net_pkt *reply;
+
+	reply = net_pkt_alloc_with_buffer(test_ctx.iface, sizeof(echo),
+					  NET_AF_INET, NET_IPPROTO_ICMP, K_FOREVER);
+	zassert_not_null(reply, "Failed to allocate echo reply");
+
+	zassert_ok(net_ipv4_create(reply, &test_base_addr, &server_addr),
+		   "Failed to create IPv4 header");
+	zassert_ok(net_icmpv4_create(reply, NET_ICMPV4_ECHO_REPLY, 0),
+		   "Failed to create ICMP header");
+	zassert_ok(net_pkt_write(reply, &echo, sizeof(echo)),
+		   "Failed to write echo reply");
+
+	net_pkt_cursor_init(reply);
+	net_ipv4_finalize(reply, NET_IPPROTO_ICMP);
+
+	zassert_ok(net_recv_data(test_ctx.iface, reply), "Failed to receive data");
+}
+
+static void hold_lock_until_echo_handler_blocked_cb(struct net_if *iface,
+						    struct dhcpv4_addr_slot *lease,
+						    void *user_data)
+{
+	ARG_UNUSED(iface);
+	ARG_UNUSED(lease);
+	ARG_UNUSED(user_data);
+
+	/* The RX thread passes the echo reply to the ICMP probe handler, which
+	 * blocks on the server lock held here.
+	 */
+	inject_icmp_echo_reply();
+	k_msleep(100);
+
+	/* The stopper has a higher priority than the RX thread, so it gets the
+	 * lock before the echo reply handler once the lock is released.
+	 */
+	k_sem_give(&stopper_go);
+	k_msleep(100);
+}
+
+/* Verify that stopping the server does not hang when the ICMP probe handler
+ * is waiting for the server lock.
+ */
+ZTEST(dhcpv4_server_tests, test_stop_with_echo_reply_handler_waiting)
+{
+	struct test_lease_count count;
+	int ret;
+
+	if (CONFIG_NET_DHCPV4_SERVER_ICMP_PROBE_TIMEOUT == 0) {
+		ztest_test_skip();
+	}
+
+	client_get_lease(true);
+
+	k_sem_reset(&stopper_go);
+	k_sem_reset(&stopper_done);
+	stopper_ret = -EINPROGRESS;
+
+	k_thread_create(&stopper_thread, stopper_stack,
+			K_THREAD_STACK_SIZEOF(stopper_stack), stopper_fn,
+			NULL, NULL, NULL, K_PRIO_COOP(0), 0, K_NO_WAIT);
+
+	ret = net_dhcpv4_server_foreach_lease(test_ctx.iface,
+					      hold_lock_until_echo_handler_blocked_cb,
+					      NULL);
+	zassert_ok(ret, "Failed to iterate leases");
+
+	ret = k_sem_take(&stopper_done, K_SECONDS(5));
+	zassert_ok(ret, "Server stop did not complete");
+	zexpect_ok(stopper_ret, "Server stop failed");
+
+	ret = k_thread_join(&stopper_thread, K_SECONDS(1));
+	zexpect_ok(ret, "Stopper thread did not exit");
+
+	ret = net_dhcpv4_server_foreach_lease(test_ctx.iface, lease_count_cb,
+					      &count);
+	zexpect_equal(ret, -ENOENT, "Server still running after stop");
+
+	/* Probing works after a restart. */
+	ret = net_dhcpv4_server_start(test_ctx.iface, &test_base_addr);
+	zassert_ok(ret, "Failed to restart server");
+
+	test_ctx.send_echo_reply = true;
+
+	client_send_discover();
+	verify_offer(false);
+	test_pkt_free();
+
+	verify_lease_count(1, 0, 1);
+	zexpect_not_equal(test_ctx.assigned_ip.s_addr,
+			  test_ctx.declined_ip.s_addr,
+			  "Server offered the conflicting address");
 }
 
 /* Verify that the DHCP server can start and validate input properly. */

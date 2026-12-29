@@ -10,7 +10,9 @@
 #include <zephyr/logging/log.h>
 #include <zephyr/mgmt/ec_host_cmd/ec_host_cmd.h>
 #include <zephyr/mgmt/ec_host_cmd/backend.h>
+#include <zephyr/sys/atomic.h>
 #include <zephyr/sys/iterable_sections.h>
+#include <zephyr/sys/util.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -70,7 +72,7 @@ static struct ec_host_cmd ec_host_cmd = {
 
 #ifdef CONFIG_EC_HOST_CMD_IN_PROGRESS_STATUS
 /* Indicates that a command has sent EC_HOST_CMD_IN_PROGRESS but hasn't sent a final status */
-static bool cmd_in_progress;
+static atomic_t cmd_in_progress;
 
 /* The final result of the last command that has sent EC_HOST_CMD_IN_PROGRESS */
 static enum ec_host_cmd_status saved_status = EC_HOST_CMD_UNAVAILABLE;
@@ -99,7 +101,7 @@ static uint8_t cal_checksum(const uint8_t *const buffer, const size_t size)
 #ifdef CONFIG_EC_HOST_CMD_IN_PROGRESS_STATUS
 bool ec_host_cmd_send_in_progress_ended(void)
 {
-	return !cmd_in_progress;
+	return !atomic_get(&cmd_in_progress);
 }
 
 enum ec_host_cmd_status ec_host_cmd_send_in_progress_status(void)
@@ -114,11 +116,10 @@ enum ec_host_cmd_status ec_host_cmd_send_in_progress_status(void)
 enum ec_host_cmd_status ec_host_cmd_send_in_progress_continue(ec_host_cmd_in_progress_cb_t cb,
 							      void *user_data)
 {
-	if (cmd_in_progress) {
+	if (!atomic_cas(&cmd_in_progress, 0, 1)) {
 		return EC_HOST_CMD_BUSY;
 	}
 
-	cmd_in_progress = true;
 	cb_in_progress = cb;
 	user_data_in_progress = user_data;
 	saved_status = EC_HOST_CMD_UNAVAILABLE;
@@ -138,7 +139,7 @@ static void handler_in_progress(struct k_work *work)
 		LOG_ERR("HC incorrect IN_PROGRESS callback");
 	}
 	cb_in_progress = NULL;
-	cmd_in_progress = false;
+	atomic_set(&cmd_in_progress, 0);
 }
 #endif /* CONFIG_EC_HOST_CMD_IN_PROGRESS_STATUS */
 
@@ -392,6 +393,46 @@ static void ec_host_cmd_log_request(const uint8_t *rx_buf)
 	}
 }
 
+ZTESTABLE_STATIC enum ec_host_cmd_status ec_host_cmd_process(struct ec_host_cmd_handler_args *args)
+{
+	const struct ec_host_cmd_handler *found_handler = NULL;
+	enum ec_host_cmd_status status;
+
+	if (args == NULL || (args->input_buf == NULL && args->input_buf_size > 0U) ||
+	    (args->output_buf == NULL && args->output_buf_max > 0U)) {
+		return EC_HOST_CMD_INVALID_PARAM;
+	}
+
+	STRUCT_SECTION_FOREACH(ec_host_cmd_handler, handler) {
+		if (handler->id == args->command) {
+			found_handler = handler;
+			break;
+		}
+	}
+
+	/* No handler in this image for requested command */
+	if (found_handler == NULL) {
+		return EC_HOST_CMD_INVALID_COMMAND;
+	}
+
+	args->output_buf_size = 0;
+
+	status = validate_handler(found_handler, args);
+	if (status != EC_HOST_CMD_SUCCESS) {
+		return status;
+	}
+
+	/*
+	 * Preemptively clear the entire response buffer so we do not
+	 * have any left over contents from previous host commands.
+	 */
+	if (args->output_buf_max > 0U) {
+		memset(args->output_buf, 0, args->output_buf_max);
+	}
+
+	return found_handler->handler(args);
+}
+
 FUNC_NORETURN static void ec_host_cmd_thread(void *hc_handle, void *arg2, void *arg3)
 {
 	ARG_UNUSED(arg2);
@@ -400,7 +441,6 @@ FUNC_NORETURN static void ec_host_cmd_thread(void *hc_handle, void *arg2, void *
 	struct ec_host_cmd *hc = (struct ec_host_cmd *)hc_handle;
 	struct ec_host_cmd_rx_ctx *rx = &hc->rx_ctx;
 	struct ec_host_cmd_tx_buf *tx = &hc->tx;
-	const struct ec_host_cmd_handler *found_handler;
 	const struct ec_host_cmd_request_header *const rx_header = (void *)rx->buf;
 	/* The pointer to rx buffer is constant during communication */
 	struct ec_host_cmd_handler_args args = {
@@ -427,39 +467,12 @@ FUNC_NORETURN static void ec_host_cmd_thread(void *hc_handle, void *arg2, void *
 
 		ec_host_cmd_log_request(rx->buf);
 
-		found_handler = NULL;
-		STRUCT_SECTION_FOREACH(ec_host_cmd_handler, handler) {
-			if (handler->id == rx_header->cmd_id) {
-				found_handler = handler;
-				break;
-			}
-		}
-
-		/* No handler in this image for requested command */
-		if (found_handler == NULL) {
-			ec_host_cmd_send_response(EC_HOST_CMD_INVALID_COMMAND, &args);
-			continue;
-		}
-
 		args.command = rx_header->cmd_id;
 		args.version = rx_header->cmd_ver;
 		args.input_buf_size = rx_header->data_len;
-		args.output_buf_max = tx->len_max - TX_HEADER_SIZE,
-		args.output_buf_size = 0;
+		args.output_buf_max = tx->len_max - TX_HEADER_SIZE;
 
-		status = validate_handler(found_handler, &args);
-		if (status != EC_HOST_CMD_SUCCESS) {
-			ec_host_cmd_send_response(status, &args);
-			continue;
-		}
-
-		/*
-		 * Preemptively clear the entire response buffer so we do not
-		 * have any left over contents from previous host commands.
-		 */
-		memset(args.output_buf, 0, args.output_buf_max);
-
-		status = found_handler->handler(&args);
+		status = ec_host_cmd_process(&args);
 
 		ec_host_cmd_send_response(status, &args);
 	}

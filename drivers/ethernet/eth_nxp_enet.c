@@ -68,17 +68,8 @@ LOG_MODULE_REGISTER(LOG_MODULE_NAME);
 
 #define RING_ID 0
 
-/* Use ENET_FRAME_MAX_VLANFRAMELEN for VLAN frame size
- * Use ENET_FRAME_MAX_FRAMELEN for Ethernet frame size
- */
-#if defined(CONFIG_NET_VLAN)
-#if !defined(ENET_FRAME_MAX_VLANFRAMELEN)
-#define ENET_FRAME_MAX_VLANFRAMELEN (ENET_FRAME_MAX_FRAMELEN + 4)
-#endif
-#define ETH_NXP_ENET_MAX_FRAMELEN ENET_FRAME_MAX_VLANFRAMELEN
-#else
-#define ETH_NXP_ENET_MAX_FRAMELEN ENET_FRAME_MAX_FRAMELEN
-#endif /* CONFIG_NET_VLAN */
+/* The longest frame of the network stack, with a VLAN and a DSA tag when enabled, and its FCS */
+#define ETH_NXP_ENET_MAX_FRAMELEN (NET_ETH_MAX_FRAME_SIZE + ENET_FRAME_CRC_LEN)
 #define ETH_NXP_ENET_BUFFER_SIZE \
 		ROUND_UP(ETH_NXP_ENET_MAX_FRAMELEN, ENET_BUFF_ALIGNMENT)
 
@@ -128,7 +119,6 @@ struct nxp_enet_mac_data {
 	struct k_work rx_work;
 	struct k_work_delayable rx_resume_work;
 	const struct device *dev;
-	struct k_sem rx_thread_sem;
 #ifndef CONFIG_ETH_NXP_ENET_RX_RECV_ZERO_COPY
 	struct k_mutex rx_frame_buf_mutex;
 #endif
@@ -224,7 +214,7 @@ static void eth_nxp_enet_rx_free(ENET_Type *base, void *buffer, void *user_data,
 }
 #endif /* CONFIG_ETH_NXP_ENET_RX_RECV_ZERO_COPY */
 
-static K_THREAD_STACK_DEFINE(enet_rx_stack, CONFIG_ETH_NXP_ENET_RX_THREAD_STACK_SIZE);
+static K_KERNEL_STACK_DEFINE(enet_rx_stack, CONFIG_ETH_NXP_ENET_RX_THREAD_STACK_SIZE);
 static struct k_work_q rx_work_queue;
 
 /* Priority of the dedicated ENET RX drain thread. Cooperative by default;
@@ -245,7 +235,7 @@ static int rx_queue_init(void)
 
 	k_work_queue_init(&rx_work_queue);
 	k_work_queue_start(&rx_work_queue, enet_rx_stack,
-			   K_THREAD_STACK_SIZEOF(enet_rx_stack),
+			   K_KERNEL_STACK_SIZEOF(enet_rx_stack),
 			   ENET_RX_THREAD_PRIO,
 			   &cfg);
 
@@ -302,6 +292,8 @@ static inline void eth_wait_for_ptp_ts(const struct device *dev, struct net_pkt 
 static const struct device *eth_nxp_enet_get_ptp_clock(const struct device *dev,
 						       struct net_if *iface __unused)
 {
+	DEVICE_DT_INST_ASSUME_ANY(dev);
+
 	const struct nxp_enet_mac_config *config = dev->config;
 
 	return config->ptp_clock;
@@ -422,10 +414,16 @@ static void eth_nxp_enet_clear_tx_chksum(uint8_t *frame, size_t len)
 
 static int eth_nxp_enet_tx(const struct device *dev, struct net_pkt *pkt)
 {
+	DEVICE_DT_INST_ASSUME_ANY(dev);
+
 	struct nxp_enet_mac_data *data = dev->data;
-	uint16_t total_len = net_pkt_get_len(pkt);
+	size_t total_len = net_pkt_get_len(pkt);
 	bool frame_is_timestamped;
 	status_t ret;
+
+	if (total_len > NET_ETH_MAX_FRAME_SIZE) {
+		return -EMSGSIZE;
+	}
 
 	/* Wait for a TX buffer descriptor to be available */
 	k_sem_take(&data->tx_buf_sem, K_FOREVER);
@@ -449,8 +447,13 @@ static int eth_nxp_enet_tx(const struct device *dev, struct net_pkt *pkt)
 	frame_is_timestamped = frame_is_timestamped && data->ptp.ptp_running;
 #endif
 
+	/*
+	 * The reclaim callback releases the packet given as frame context. Only a
+	 * timestamped frame gets a reference for it, in eth_wait_for_ptp_ts(), so
+	 * only that frame carries the packet.
+	 */
 	ret = ENET_SendFrame(data->base, &data->enet_handle, data->tx_frame_buf, total_len, RING_ID,
-			     frame_is_timestamped, pkt);
+			     frame_is_timestamped, frame_is_timestamped ? pkt : NULL);
 
 	if (ret != kStatus_Success) {
 		LOG_ERR("ENET_SendFrame error: %d", ret);
@@ -468,6 +471,8 @@ static int eth_nxp_enet_tx(const struct device *dev, struct net_pkt *pkt)
 static enum ethernet_hw_caps eth_nxp_enet_get_capabilities(const struct device *dev,
 							   struct net_if *iface __unused)
 {
+	DEVICE_DT_INST_ASSUME_ANY(dev);
+
 	const struct nxp_enet_mac_config *config = dev->config;
 	enum ethernet_hw_caps caps;
 
@@ -499,6 +504,8 @@ static int eth_nxp_enet_set_config(const struct device *dev,
 				   enum ethernet_config_type type,
 				   const struct ethernet_config *cfg)
 {
+	DEVICE_DT_INST_ASSUME_ANY(dev);
+
 	struct nxp_enet_mac_data *data = dev->data;
 
 	switch (type) {
@@ -550,9 +557,10 @@ static int eth_nxp_enet_get_config(const struct device *dev,
 	case ETHERNET_CONFIG_TYPE_TX_CHECKSUM_SUPPORT:
 		cfg->chksum_support = ETHERNET_CHECKSUM_SUPPORT_IPV4_HEADER	|
 				      ETHERNET_CHECKSUM_SUPPORT_IPV4_ICMP	|
-				      ETHERNET_CHECKSUM_SUPPORT_IPV6_HEADER	|
-				      ETHERNET_CHECKSUM_SUPPORT_TCP		|
-				      ETHERNET_CHECKSUM_SUPPORT_UDP;
+				      ETHERNET_CHECKSUM_SUPPORT_IPV4_TCP	|
+				      ETHERNET_CHECKSUM_SUPPORT_IPV4_UDP	|
+				      ETHERNET_CHECKSUM_SUPPORT_IPV6_TCP	|
+				      ETHERNET_CHECKSUM_SUPPORT_IPV6_UDP;
 		return 0;
 	default:
 		break;
@@ -725,7 +733,6 @@ static void eth_nxp_enet_rx_resume(struct k_work *work)
 		CONTAINER_OF(dwork, struct nxp_enet_mac_data, rx_resume_work);
 
 	/* Stands in for the RX interrupt, which is still masked */
-	k_sem_give(&data->rx_thread_sem);
 	k_work_submit_to_queue(&rx_work_queue, &data->rx_work);
 }
 
@@ -734,11 +741,10 @@ static void eth_nxp_enet_rx_thread(struct k_work *work)
 	struct nxp_enet_mac_data *data =
 		CONTAINER_OF(work, struct nxp_enet_mac_data, rx_work);
 	const struct device *dev = data->dev;
-	int ret;
 
-	if (k_sem_take(&data->rx_thread_sem, K_FOREVER)) {
-		return;
-	}
+	DEVICE_DT_INST_ASSUME_ANY(dev);
+
+	int ret;
 
 	/*
 	 * Keep reading after a dropped frame (-EIO) too. It has been consumed,
@@ -769,6 +775,9 @@ static void nxp_enet_phy_cb(const struct device *phy,
 				void *eth_dev)
 {
 	const struct device *dev = eth_dev;
+
+	DEVICE_DT_INST_ASSUME_ANY(dev);
+
 	struct nxp_enet_mac_data *data = dev->data;
 	enet_mii_speed_t speed;
 	enet_mii_duplex_t duplex;
@@ -800,6 +809,9 @@ static void nxp_enet_phy_cb(const struct device *phy,
 static void eth_nxp_enet_iface_init(struct net_if *iface)
 {
 	const struct device *dev = net_if_get_device(iface);
+
+	DEVICE_DT_INST_ASSUME_ANY(dev);
+
 	struct nxp_enet_mac_data *data = dev->data;
 	const struct nxp_enet_mac_config *config = dev->config;
 
@@ -811,6 +823,9 @@ static void eth_nxp_enet_iface_init(struct net_if *iface)
 
 	ethernet_init(iface);
 	net_if_carrier_off(iface);
+
+	/* Each packet is copied into the TX frame buffer before it is sent */
+	net_if_set_tx_sg_frags(iface, NET_IF_TX_SG_FRAGS_UNLIMITED);
 
 	phy_link_callback_set(config->phy_dev, nxp_enet_phy_cb, (void *)dev);
 
@@ -839,12 +854,12 @@ static void eth_callback(ENET_Type *base, enet_handle_t *handle,
 			 enet_event_t event, enet_frame_info_t *frameinfo, void *param)
 {
 	const struct device *dev = param;
+
+	DEVICE_DT_INST_ASSUME_ANY(dev);
+
 	struct nxp_enet_mac_data *data = dev->data;
 
 	switch (event) {
-	case kENET_RxEvent:
-		k_sem_give(&data->rx_thread_sem);
-		break;
 	case kENET_TxEvent:
 		ts_register_tx_event(dev, frameinfo);
 		k_sem_give(&data->tx_buf_sem);
@@ -866,6 +881,8 @@ static void eth_callback(ENET_Type *base, enet_handle_t *handle,
 
 static void eth_nxp_enet_isr(const struct device *dev)
 {
+	DEVICE_DT_INST_ASSUME_ANY(dev);
+
 	const struct nxp_enet_mac_config *config __maybe_unused = dev->config;
 	struct nxp_enet_mac_data *data = dev->data;
 	unsigned int irq_lock_key = irq_lock();
@@ -901,6 +918,8 @@ static void eth_nxp_enet_isr(const struct device *dev)
 static const struct device *eth_nxp_enet_get_phy(const struct device *dev,
 						 struct net_if *iface __unused)
 {
+	DEVICE_DT_INST_ASSUME_ANY(dev);
+
 	const struct nxp_enet_mac_config *config = dev->config;
 
 	return config->phy_dev;
@@ -978,6 +997,8 @@ static inline void nxp_enet_fused_mac(uint8_t *mac_addr)
 
 static int eth_nxp_enet_init(const struct device *dev)
 {
+	DEVICE_DT_INST_ASSUME_ANY(dev);
+
 	struct nxp_enet_mac_data *data = dev->data;
 	const struct nxp_enet_mac_config *config = dev->config;
 	enet_config_t enet_config;
@@ -989,7 +1010,6 @@ static int eth_nxp_enet_init(const struct device *dev)
 #ifndef CONFIG_ETH_NXP_ENET_RX_RECV_ZERO_COPY
 	k_mutex_init(&data->rx_frame_buf_mutex);
 #endif
-	k_sem_init(&data->rx_thread_sem, 0, CONFIG_ETH_NXP_ENET_RX_BUFFERS);
 	k_sem_init(&data->tx_buf_sem,
 		   CONFIG_ETH_NXP_ENET_TX_BUFFERS, CONFIG_ETH_NXP_ENET_TX_BUFFERS);
 #if defined(CONFIG_PTP_CLOCK_NXP_ENET)
@@ -1024,9 +1044,11 @@ static int eth_nxp_enet_init(const struct device *dev)
 		enet_config.macSpecialConfig |= kENET_ControlPromiscuousEnable;
 	}
 
-	if (IS_ENABLED(CONFIG_NET_VLAN)) {
-		enet_config.macSpecialConfig |= kENET_ControlVLANTagEnable;
-	}
+	/*
+	 * The length of a VLAN tag is part of this one. kENET_ControlVLANTagEnable is not
+	 * set, as all it does is replace this length by the one of a frame with a VLAN tag.
+	 */
+	enet_config.rxMaxFrameLen = ETH_NXP_ENET_MAX_FRAMELEN;
 
 	if (IS_ENABLED(CONFIG_ETH_NXP_ENET_HW_ACCELERATION)) {
 		enet_config.txAccelerConfig |=
@@ -1125,6 +1147,8 @@ static int eth_nxp_enet_init(const struct device *dev)
 #if defined(CONFIG_NET_POWER_MANAGEMENT)
 static int eth_nxp_enet_device_pm_action(const struct device *dev, enum pm_device_action action)
 {
+	DEVICE_DT_INST_ASSUME_ANY(dev);
+
 	const struct nxp_enet_mac_config *config = dev->config;
 	struct nxp_enet_mac_data *data = dev->data;
 	int ret;
@@ -1391,6 +1415,8 @@ struct nxp_enet_mod_data {
 
 static int nxp_enet_mod_init(const struct device *dev)
 {
+	DEVICE_DT_ASSUME_ANY(dev, nxp_enet);
+
 	const struct nxp_enet_mod_config *config = dev->config;
 	int ret;
 

@@ -23,6 +23,9 @@ LOG_MODULE_REGISTER(i2c_ite_it51xxx, CONFIG_I2C_LOG_LEVEL);
 #include "i2c_bitbang.h"
 #include "i2c-priv.h"
 
+/* Minimum interval between non-NACK error logs per call site */
+#define I2C_ERR_LOG_INTERVAL_MS 1000
+
 /*
  * it51xxx SMBus host registers definition
  * base1(0xf04100): A, B, C, D, E, F; base2(0xf04200): G, H, I
@@ -299,7 +302,7 @@ struct i2c_it51xxx_config {
 	struct gpio_dt_spec scl_gpios;
 	/* SDA GPIO cells */
 	struct gpio_dt_spec sda_gpios;
-	int transfer_timeout_ms;
+	k_timeout_t transfer_timeout;
 	mm_reg_t host_base;
 	mm_reg_t target_base;
 	mm_reg_t i2cbase;
@@ -720,26 +723,15 @@ static int i2c_parsing_return_value(const struct device *dev)
 		return 0;
 	}
 
-	if (data->err == ETIMEDOUT) {
-		/* Connection timed out */
-		LOG_ERR("I2C ch%d Address:0x%X Transaction time out.", config->port,
-			data->addr_16bit);
+	/* Hardware also sets HOSTA_DVER alongside HOSTA_NACK on NACK. */
+	if ((data->err & HOSTA_NACK) && !(data->err & ~(HOSTA_NACK | HOSTA_DVER))) {
+		LOG_DBG("I2C ch%d Address:0x%X NACK error: device does not response ACK.",
+			config->port, data->addr_16bit);
 	} else {
-		LOG_DBG("I2C ch%d Address:0x%X Host error bits message:", config->port,
-			data->addr_16bit);
-		/* Host error bits message*/
-		if (data->err & HOSTA_TMOE) {
-			LOG_ERR("Time-out error: hardware time-out error.");
-		}
-		if (data->err & HOSTA_NACK) {
-			LOG_DBG("NACK error: device does not response ACK.");
-		}
-		if (data->err & HOSTA_FAIL) {
-			LOG_ERR("Fail: a processing transmission is killed.");
-		}
-		if (data->err & HOSTA_BSER) {
-			LOG_ERR("BUS error: SMBus has lost arbitration.");
-		}
+		LOG_ERR_RATELIMIT_RATE(I2C_ERR_LOG_INTERVAL_MS,
+				       "I2C ch%d:0x%X err=0x%x (SMBPCTL=0x%02x)", config->port,
+				       data->addr_16bit, data->err,
+				       sys_read8(config->host_base + SMB_SMBPCTL));
 	}
 
 	return -EIO;
@@ -762,7 +754,7 @@ static int i2c_is_busy(const struct device *dev)
 static int i2c_bus_not_available(const struct device *dev)
 {
 	if (i2c_is_busy(dev) || (i2c_get_line_levels(dev) != SMB_LINE_IDLE)) {
-		return -EIO;
+		return -EBUSY;
 	}
 
 	return 0;
@@ -1456,6 +1448,8 @@ static void i2c_standard_port_set_frequency(const struct device *dev, int freq_h
 
 static int i2c_it51xxx_configure(const struct device *dev, uint32_t dev_config_raw)
 {
+	DEVICE_DT_INST_ASSUME_ANY(dev);
+
 	const struct i2c_it51xxx_config *config = dev->config;
 	struct i2c_it51xxx_data *const data = dev->data;
 	uint32_t freq_set;
@@ -1494,6 +1488,8 @@ static int i2c_it51xxx_configure(const struct device *dev, uint32_t dev_config_r
 
 static int i2c_it51xxx_get_config(const struct device *dev, uint32_t *dev_config)
 {
+	DEVICE_DT_INST_ASSUME_ANY(dev);
+
 	struct i2c_it51xxx_data *const data = dev->data;
 	uint32_t speed;
 
@@ -1521,8 +1517,11 @@ static int i2c_it51xxx_get_config(const struct device *dev, uint32_t *dev_config
 static int i2c_it51xxx_transfer(const struct device *dev, struct i2c_msg *msgs, uint8_t num_msgs,
 				uint16_t addr)
 {
+	DEVICE_DT_INST_ASSUME_ANY(dev);
+
 	const struct i2c_it51xxx_config *config = dev->config;
 	struct i2c_it51xxx_data *data = dev->data;
+	bool timed_out = false;
 	int ret;
 
 #ifdef CONFIG_I2C_TARGET
@@ -1545,13 +1544,8 @@ static int i2c_it51xxx_transfer(const struct device *dev, struct i2c_msg *msgs, 
 		/* Make sure we're in a good state to start */
 		if (i2c_bus_not_available(dev)) {
 			/* Recovery I2C bus */
-			i2c_recover_bus(dev);
-			/*
-			 * After resetting I2C bus, if I2C bus is not available
-			 * (No external pull-up), drop the transaction.
-			 */
-			if (i2c_bus_not_available(dev)) {
-				ret = -EIO;
+			ret = i2c_recover_bus(dev);
+			if (ret != 0) {
 				goto done;
 			}
 		}
@@ -1597,7 +1591,7 @@ static int i2c_it51xxx_transfer(const struct device *dev, struct i2c_msg *msgs, 
 		}
 #endif
 		/* Wait for the transfer to complete */
-		ret = k_sem_take(&data->device_sync_sem, K_MSEC(config->transfer_timeout_ms));
+		ret = k_sem_take(&data->device_sync_sem, config->transfer_timeout);
 		/*
 		 * The irq will be enabled at the condition of start or repeat start of I2C.
 		 * If timeout occurs without being wake up during suspend(ex: interrupt is not
@@ -1613,11 +1607,12 @@ static int i2c_it51xxx_transfer(const struct device *dev, struct i2c_msg *msgs, 
 		}
 
 		if (ret != 0) {
-			data->err = ETIMEDOUT;
+			timed_out = true;
 			/* Reset i2c port */
 			i2c_reset(dev);
-			LOG_ERR("I2C ch%d:0x%X reset cause %d", config->port, data->addr_16bit,
-				I2C_RC_TIMEOUT);
+			LOG_ERR_RATELIMIT_RATE(I2C_ERR_LOG_INTERVAL_MS,
+					       "I2C ch%d:0x%X reset cause %d", config->port,
+					       data->addr_16bit, I2C_RC_TIMEOUT);
 			/* If this message is sent fail, drop the transaction. */
 			break;
 		}
@@ -1640,12 +1635,17 @@ static int i2c_it51xxx_transfer(const struct device *dev, struct i2c_msg *msgs, 
 	}
 #endif
 	/* Reset i2c channel status */
-	if (data->err || (data->msg->flags & I2C_MSG_STOP)) {
+	if (data->err || timed_out || (data->msg->flags & I2C_MSG_STOP)) {
 		data->i2ccs = I2C_CH_NORMAL;
 	}
 
 	/* Save return value. */
-	ret = i2c_parsing_return_value(dev);
+	ret = timed_out ? -EIO : i2c_parsing_return_value(dev);
+	/* Exclude HOSTA_DVER since hardware also sets it alongside HOSTA_NACK. */
+	if (!(data->err & ~HOSTA_ANY_ERROR) &&
+	    (data->err & (HOSTA_BSER | HOSTA_FAIL | HOSTA_TMOE))) {
+		i2c_reset(dev);
+	}
 
 done:
 #ifdef CONFIG_PM
@@ -1689,6 +1689,8 @@ static const struct i2c_bitbang_io i2c_it51xxx_bitbang_io = {
 
 static int i2c_it51xxx_recover_bus(const struct device *dev)
 {
+	DEVICE_DT_INST_ASSUME_ANY(dev);
+
 	const struct i2c_it51xxx_config *config = dev->config;
 	struct i2c_it51xxx_data *data = dev->data;
 	int ret;
@@ -1704,7 +1706,8 @@ static int i2c_it51xxx_recover_bus(const struct device *dev)
 
 	ret = i2c_bitbang_recover_bus(&data->bitbang);
 	if (ret != 0) {
-		LOG_ERR("%s: Failed to recover bus (err %d)", dev->name, ret);
+		LOG_ERR_RATELIMIT_RATE(I2C_ERR_LOG_INTERVAL_MS,
+				       "%s: Failed to recover bus (err %d)", dev->name, ret);
 	}
 
 	/* Set GPIO back to I2C alternate function of SCL */
@@ -1716,15 +1719,18 @@ static int i2c_it51xxx_recover_bus(const struct device *dev)
 
 	/* Reset i2c port */
 	i2c_reset(dev);
-	LOG_ERR("I2C ch%d reset cause %d", config->port, I2C_RC_NO_IDLE_FOR_START);
+	LOG_ERR_RATELIMIT_RATE(I2C_ERR_LOG_INTERVAL_MS, "I2C ch%d reset cause %d", config->port,
+			       I2C_RC_NO_IDLE_FOR_START);
 
-	return 0;
+	return i2c_bus_not_available(dev);
 }
 
 #ifdef CONFIG_I2C_TARGET
 static int i2c_it51xxx_target_register(const struct device *dev,
 				       struct i2c_target_config *target_cfg)
 {
+	DEVICE_DT_INST_ASSUME_ANY(dev);
+
 	const struct i2c_it51xxx_config *config = dev->config;
 	struct i2c_it51xxx_data *data = dev->data;
 	uint8_t slsta;
@@ -1822,6 +1828,8 @@ static int i2c_it51xxx_target_register(const struct device *dev,
 static int i2c_it51xxx_target_unregister(const struct device *dev,
 					 struct i2c_target_config *target_cfg)
 {
+	DEVICE_DT_INST_ASSUME_ANY(dev);
+
 	const struct i2c_it51xxx_config *config = dev->config;
 	struct i2c_it51xxx_data *data = dev->data;
 	bool match_reg = false;
@@ -1891,6 +1899,8 @@ static DEVICE_API(i2c, i2c_it51xxx_driver_api) = {
 
 static int i2c_it51xxx_init(const struct device *dev)
 {
+	DEVICE_DT_INST_ASSUME_ANY(dev);
+
 	struct i2c_it51xxx_data *data = dev->data;
 	const struct i2c_it51xxx_config *config = dev->config;
 	int error, status;
@@ -2051,7 +2061,7 @@ BUILD_ASSERT((NUM_FIFO_CTRL_OFFSET_INSTS == 0) ||
 		.pcfg = PINCTRL_DT_INST_DEV_CONFIG_GET(inst),                                      \
 		.scl_gpios = GPIO_DT_SPEC_INST_GET(inst, scl_gpios),                               \
 		.sda_gpios = GPIO_DT_SPEC_INST_GET(inst, sda_gpios),                               \
-		.transfer_timeout_ms = I2C_DT_INST_TRANSFER_TIMEOUT_MS(inst),                      \
+		.transfer_timeout = I2C_DT_INST_TRANSFER_TIMEOUT(inst),                            \
 		.bitrate = DT_INST_PROP(inst, clock_frequency),                                    \
 		.i2c_irq_base = DT_INST_IRQ_BY_IDX(inst, 0, irq),                                  \
 		.i2cs_irq_base = DT_INST_IRQ_BY_IDX(inst, 1, irq),                                 \

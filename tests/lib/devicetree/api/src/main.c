@@ -6,6 +6,7 @@
 
 #include <zephyr/ztest.h>
 #include <zephyr/devicetree.h>
+#include <zephyr/devicetree/counter-alarm.h>
 #include <zephyr/devicetree/counter-capture.h>
 #include <zephyr/devicetree/nvmem.h>
 #include <zephyr/device.h>
@@ -1064,6 +1065,26 @@ ZTEST(devicetree_api, test_irq)
 	zassert_true(DT_IRQ_HAS_CELL(TEST_IRQ, priority), "");
 	zassert_false(DT_IRQ_HAS_CELL(TEST_IRQ, foo), "");
 
+	/* DT_IRQ_HAS_CELL_AT_NAME */
+	zassert_true(DT_IRQ_HAS_CELL_AT_NAME(TEST_IRQ, err, irq), "");
+	zassert_true(DT_IRQ_HAS_CELL_AT_NAME(TEST_IRQ, done, priority), "");
+	zassert_false(DT_IRQ_HAS_CELL_AT_NAME(TEST_IRQ, err, foo), "");
+	zassert_false(DT_IRQ_HAS_CELL_AT_NAME(TEST_IRQ, alpha, irq), "");
+
+	/* DT_IRQ_BY_IDX_OR */
+	zassert_equal(DT_IRQ_BY_IDX_OR(TEST_IRQ, 1, priority, -1), 5, "");
+	zassert_equal(DT_IRQ_BY_IDX_OR(TEST_IRQ, 1, foo, -1), -1, "");
+	zassert_equal(DT_IRQ_BY_IDX_OR(TEST_IRQ, 3, irq, -1), -1, "");
+
+	/* DT_IRQ_BY_NAME_OR */
+	zassert_equal(DT_IRQ_BY_NAME_OR(TEST_IRQ, stat, priority, -1), 5, "");
+	zassert_equal(DT_IRQ_BY_NAME_OR(TEST_IRQ, stat, foo, -1), -1, "");
+	zassert_equal(DT_IRQ_BY_NAME_OR(TEST_IRQ, alpha, irq, -1), -1, "");
+
+	/* DT_IRQ_OR */
+	zassert_equal(DT_IRQ_OR(TEST_IRQ, priority, -1), 3, "");
+	zassert_equal(DT_IRQ_OR(TEST_IRQ, foo, -1), -1, "");
+
 	/* DT_IRQ_HAS_NAME */
 	zassert_true(DT_IRQ_HAS_NAME(TEST_IRQ, err), "");
 	zassert_true(DT_IRQ_HAS_NAME(TEST_IRQ, stat), "");
@@ -1144,6 +1165,22 @@ ZTEST(devicetree_api, test_irq)
 	/* DT_INST_IRQ */
 	zassert_equal(DT_INST_IRQ(0, irq), 30, "");
 	zassert_equal(DT_INST_IRQ(0, priority), 3, "");
+
+	/* DT_INST_IRQ_HAS_CELL_AT_NAME */
+	zassert_true(DT_INST_IRQ_HAS_CELL_AT_NAME(0, stat, priority), "");
+	zassert_false(DT_INST_IRQ_HAS_CELL_AT_NAME(0, stat, foo), "");
+
+	/* DT_INST_IRQ_BY_IDX_OR */
+	zassert_equal(DT_INST_IRQ_BY_IDX_OR(0, 2, priority, -1), 7, "");
+	zassert_equal(DT_INST_IRQ_BY_IDX_OR(0, 2, foo, -1), -1, "");
+
+	/* DT_INST_IRQ_BY_NAME_OR */
+	zassert_equal(DT_INST_IRQ_BY_NAME_OR(0, done, priority, -1), 7, "");
+	zassert_equal(DT_INST_IRQ_BY_NAME_OR(0, done, foo, -1), -1, "");
+
+	/* DT_INST_IRQ_OR */
+	zassert_equal(DT_INST_IRQ_OR(0, priority, -1), 3, "");
+	zassert_equal(DT_INST_IRQ_OR(0, foo, -1), -1, "");
 
 	/* DT_INST_IRQN */
 #ifndef CONFIG_MULTI_LEVEL_INTERRUPTS
@@ -1912,6 +1949,82 @@ ZTEST(devicetree_api, test_pwms)
 
 	/* DT_INST_PWMS_FLAGS */
 	zassert_equal(DT_INST_PWMS_FLAGS(0), 3, "");
+}
+
+#undef DT_DRV_COMPAT
+#define DT_DRV_COMPAT vnd_phandle_holder
+ZTEST(devicetree_api, test_counter_alarms)
+{
+	/* DT_COUNTER_ALARMS_CTLR_BY_IDX */
+	zexpect_true(DT_SAME_NODE(DT_COUNTER_ALARMS_CTLR_BY_IDX(TEST_PH, counter_alarms, 0),
+				  TEST_COUNTER_CTLR_1));
+	zexpect_true(DT_SAME_NODE(DT_COUNTER_ALARMS_CTLR_BY_IDX(TEST_PH, counter_alarms, 1),
+				  TEST_COUNTER_CTLR_2));
+
+	/* DT_COUNTER_ALARMS_CTLR_BY_NAME */
+	zexpect_true(DT_SAME_NODE(DT_COUNTER_ALARMS_CTLR_BY_NAME(TEST_PH, counter_alarms, alpha),
+				  TEST_COUNTER_CTLR_1));
+	zexpect_true(DT_SAME_NODE(DT_COUNTER_ALARMS_CTLR_BY_NAME(TEST_PH, counter_alarms, beta),
+				  TEST_COUNTER_CTLR_2));
+
+	/* DT_COUNTER_ALARMS_CTLR */
+	zexpect_true(DT_SAME_NODE(DT_COUNTER_ALARMS_CTLR(TEST_PH, counter_alarms),
+				  TEST_COUNTER_CTLR_1));
+
+	/* DT_COUNTER_ALARMS_CELL_BY_IDX */
+	zexpect_equal(DT_COUNTER_ALARMS_CELL_BY_IDX(TEST_PH, counter_alarms, 1, channel), 3);
+
+	/* DT_COUNTER_ALARMS_CELL_BY_NAME */
+	zexpect_equal(DT_COUNTER_ALARMS_CELL_BY_NAME(TEST_PH, counter_alarms, alpha, channel), 1);
+
+	/* DT_COUNTER_ALARMS_CELL */
+	zexpect_equal(DT_COUNTER_ALARMS_CELL(TEST_PH, counter_alarms, channel), 1);
+
+	/* DT_COUNTER_ALARMS_CHANNEL_BY_IDX */
+	zexpect_equal(DT_COUNTER_ALARMS_CHANNEL_BY_IDX(TEST_PH, counter_alarms, 1), 3);
+
+	/* DT_COUNTER_ALARMS_CHANNEL_BY_NAME */
+	zexpect_equal(DT_COUNTER_ALARMS_CHANNEL_BY_NAME(TEST_PH, counter_alarms, beta), 3);
+
+	/* DT_COUNTER_ALARMS_CHANNEL */
+	zexpect_equal(DT_COUNTER_ALARMS_CHANNEL(TEST_PH, counter_alarms), 1);
+
+	/* DT_INST */
+	zassert_equal(DT_NUM_INST_STATUS_OKAY(DT_DRV_COMPAT), 1);
+
+	/* DT_INST_COUNTER_ALARMS_CTLR_BY_IDX */
+	zexpect_true(DT_SAME_NODE(DT_INST_COUNTER_ALARMS_CTLR_BY_IDX(0, counter_alarms, 0),
+				  TEST_COUNTER_CTLR_1));
+	zexpect_true(DT_SAME_NODE(DT_INST_COUNTER_ALARMS_CTLR_BY_IDX(0, counter_alarms, 1),
+				  TEST_COUNTER_CTLR_2));
+
+	/* DT_INST_COUNTER_ALARMS_CTLR_BY_NAME */
+	zexpect_true(DT_SAME_NODE(DT_INST_COUNTER_ALARMS_CTLR_BY_NAME(0, counter_alarms, alpha),
+				  TEST_COUNTER_CTLR_1));
+	zexpect_true(DT_SAME_NODE(DT_INST_COUNTER_ALARMS_CTLR_BY_NAME(0, counter_alarms, beta),
+				  TEST_COUNTER_CTLR_2));
+
+	/* DT_INST_COUNTER_ALARMS_CTLR */
+	zexpect_true(DT_SAME_NODE(DT_INST_COUNTER_ALARMS_CTLR(0, counter_alarms),
+				  TEST_COUNTER_CTLR_1));
+
+	/* DT_INST_COUNTER_ALARMS_CELL_BY_IDX */
+	zexpect_equal(DT_INST_COUNTER_ALARMS_CELL_BY_IDX(0, counter_alarms, 1, channel), 3);
+
+	/* DT_INST_COUNTER_ALARMS_CELL_BY_NAME */
+	zexpect_equal(DT_INST_COUNTER_ALARMS_CELL_BY_NAME(0, counter_alarms, beta, channel), 3);
+
+	/* DT_INST_COUNTER_ALARMS_CELL */
+	zexpect_equal(DT_INST_COUNTER_ALARMS_CELL(0, counter_alarms, channel), 1);
+
+	/* DT_INST_COUNTER_ALARMS_CHANNEL_BY_IDX */
+	zexpect_equal(DT_INST_COUNTER_ALARMS_CHANNEL_BY_IDX(0, counter_alarms, 1), 3);
+
+	/* DT_INST_COUNTER_ALARMS_CHANNEL_BY_NAME */
+	zexpect_equal(DT_INST_COUNTER_ALARMS_CHANNEL_BY_NAME(0, counter_alarms, alpha), 1);
+
+	/* DT_INST_COUNTER_ALARMS_CHANNEL */
+	zexpect_equal(DT_INST_COUNTER_ALARMS_CHANNEL(0, counter_alarms), 1);
 }
 
 #undef DT_DRV_COMPAT
@@ -5144,11 +5257,35 @@ ZTEST(devicetree_api, test_device_class)
 #undef ADD_ARG_CLASS_OKAY
 }
 
+ZTEST(devicetree_api, test_device_class_declared)
+{
+#define CLASS_NAME(cls, ...) STRINGIFY(cls),
+	static const char *const classes[] = {DT_FOREACH_CLASS_VARGS_HELPER(CLASS_NAME, 0)};
+#undef CLASS_NAME
+	bool has_class_a = false;
+	bool has_service = false;
+
+	for (size_t i = 0; i < ARRAY_SIZE(classes); i++) {
+		has_class_a = has_class_a || strcmp(classes[i], "vnd_class_a") == 0;
+		has_service = has_service || strcmp(classes[i], "vnd_service") == 0;
+		zassert_true(strcmp(classes[i], "vnd_no_such_class") != 0);
+	}
+
+	zassert_true(has_class_a);
+	/* Class declared in a base binding without a compatible */
+	zassert_true(has_service);
+}
+
 ZTEST(devicetree_api, test_device_class_kconfig)
 {
 	/* $(dt_class_enabled,...) sees classes declared in bindings */
 	zassert_true(IS_ENABLED(CONFIG_TEST_DT_CLASS_ENABLED));
 	zassert_false(IS_ENABLED(CONFIG_TEST_DT_CLASS_ENABLED_MISSING));
+
+	/* $(dt_class_enabled_num,...) counts the nodes that DT_NUM_CLASS_STATUS_OKAY() counts */
+	zassert_equal(CONFIG_TEST_DT_CLASS_ENABLED_NUM, DT_NUM_CLASS_STATUS_OKAY(vnd_class_a));
+	zassert_true(CONFIG_TEST_DT_CLASS_ENABLED_NUM > 0);
+	zassert_equal(CONFIG_TEST_DT_CLASS_ENABLED_NUM_MISSING, 0);
 }
 
 ZTEST_SUITE(devicetree_api, NULL, NULL, NULL, NULL, NULL);

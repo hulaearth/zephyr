@@ -13,26 +13,36 @@
 #ifdef CONFIG_RISCV_SOC_CONTEXT_SAVE
 
 /* Andes V5 specific registers. */
-#if defined(CONFIG_RISCV_CUSTOM_CSR_ANDES_PFT) && \
+#if (defined(CONFIG_RISCV_CUSTOM_CSR_ANDES_PFT) || \
+	(defined(CONFIG_CPU_ANDES_N22) && defined(CONFIG_RISCV_HAS_CLIC))) && \
 	defined(CONFIG_RISCV_CUSTOM_CSR_ANDES_HWDSP)
 	#define CUSTOM_CSR_ESF_MEMBERS			\
-		uint32_t mxstatus;			\
-		uint32_t ucode				\
+		unsigned long mxstatus;			\
+		unsigned long ucode			\
 
 	#define CUSTOM_CSR_ESF_INIT			\
 		0,					\
 		0
 
-#elif defined(CONFIG_RISCV_CUSTOM_CSR_ANDES_PFT)
+#elif defined(CONFIG_RISCV_CUSTOM_CSR_ANDES_PFT) || \
+	(defined(CONFIG_CPU_ANDES_N22) && defined(CONFIG_RISCV_HAS_CLIC))
 	#define CUSTOM_CSR_ESF_MEMBERS			\
-		uint32_t mxstatus
+		unsigned long mxstatus
 
 	#define CUSTOM_CSR_ESF_INIT			\
 		0
 
 #elif defined(CONFIG_RISCV_CUSTOM_CSR_ANDES_HWDSP)
 	#define CUSTOM_CSR_ESF_MEMBERS			\
-		uint32_t ucode
+		unsigned long ucode
+
+	#define CUSTOM_CSR_ESF_INIT			\
+		0
+
+#else
+	/* Avoid an empty struct */
+	#define CUSTOM_CSR_ESF_MEMBERS			\
+		unsigned long reserved
 
 	#define CUSTOM_CSR_ESF_INIT			\
 		0

@@ -48,9 +48,6 @@ ZASSERT_MODULE(DEFAULT);
 				     struct bt_l2cap_le_chan, rtx_work)
 #define CHAN_RX(_w) CONTAINER_OF(_w, struct bt_l2cap_le_chan, rx_work)
 
-#define L2CAP_LE_MIN_MTU		23
-#define L2CAP_LE_MIN_MPS		23
-
 #define L2CAP_LE_MAX_CREDITS		(BT_BUF_ACL_RX_COUNT - 1)
 
 #define L2CAP_LE_CID_FIXED_START 0x0001
@@ -654,29 +651,27 @@ static int l2cap_le_conn_req(struct bt_l2cap_le_chan *ch)
 }
 
 #if defined(CONFIG_BT_L2CAP_ECRED)
-static int l2cap_ecred_conn_req(struct bt_l2cap_chan **chan, int channels)
+struct net_buf *bt_l2cap_ecred_conn_req_alloc(size_t channels)
 {
-	struct net_buf *buf;
+	return l2cap_create_le_sig_pdu(BT_L2CAP_ECRED_CONN_REQ, get_ident(),
+				       sizeof(struct bt_l2cap_ecred_conn_req) +
+					       (channels * sizeof(uint16_t)));
+}
+
+/* Fill and send a request from bt_l2cap_ecred_conn_req_alloc(), allocated for
+ * at least as many channels
+ */
+static void l2cap_ecred_conn_req_send(struct bt_l2cap_chan **chan, int channels,
+				      struct net_buf *buf)
+{
+	struct bt_l2cap_sig_hdr *hdr = (struct bt_l2cap_sig_hdr *)buf->data;
 	struct bt_l2cap_ecred_conn_req *req;
 	struct bt_l2cap_le_chan *ch;
 	int i;
-	uint8_t ident;
 	__maybe_unused uint16_t req_psm;
 	__maybe_unused uint16_t req_mtu;
 
-	if (!chan || !channels) {
-		return -EINVAL;
-	}
-
-	ident = get_ident();
-
-	buf = l2cap_create_le_sig_pdu(BT_L2CAP_ECRED_CONN_REQ, ident,
-				      sizeof(*req) +
-				      (channels * sizeof(uint16_t)));
-
-	if (!buf) {
-		return -ENOMEM;
-	}
+	hdr->len = sys_cpu_to_le16(sizeof(*req) + (channels * sizeof(uint16_t)));
 
 	req = net_buf_add(buf, sizeof(*req));
 
@@ -698,19 +693,36 @@ static int l2cap_ecred_conn_req(struct bt_l2cap_chan **chan, int channels)
 		__ASSERT(ch->tx.mtu == req_mtu,
 			 "The MTU shall be the same for channels in the same request.");
 
-		ch->ident = ident;
+		ch->ident = hdr->ident;
 		ch->pending_req = BT_L2CAP_ECRED_CONN_REQ;
 
 		net_buf_add_le16(buf, ch->rx.cid);
 	}
 
 	l2cap_chan_send_req(*chan, buf, L2CAP_CONN_TIMEOUT);
+}
+
+static int l2cap_ecred_conn_req(struct bt_l2cap_chan **chan, int channels)
+{
+	struct net_buf *buf;
+
+	if (chan == NULL || channels == 0) {
+		return -EINVAL;
+	}
+
+	buf = bt_l2cap_ecred_conn_req_alloc(channels);
+	if (buf == NULL) {
+		return -ENOMEM;
+	}
+
+	l2cap_ecred_conn_req_send(chan, channels, buf);
 
 	return 0;
 }
 #endif /* defined(CONFIG_BT_L2CAP_ECRED) */
 
-static void l2cap_le_encrypt_change(struct bt_l2cap_chan *chan, uint8_t status)
+/* Returns true if the channel was released */
+static bool l2cap_le_encrypt_change(struct bt_l2cap_chan *chan, uint8_t status)
 {
 	int err;
 	struct bt_l2cap_le_chan *le = BT_L2CAP_LE_CHAN(chan);
@@ -718,7 +730,7 @@ static void l2cap_le_encrypt_change(struct bt_l2cap_chan *chan, uint8_t status)
 	/* Skip channels that are not pending waiting for encryption */
 	if (!atomic_test_and_clear_bit(chan->status,
 				       BT_L2CAP_STATUS_ENCRYPT_PENDING)) {
-		return;
+		return false;
 	}
 
 	if (status) {
@@ -743,7 +755,7 @@ static void l2cap_le_encrypt_change(struct bt_l2cap_chan *chan, uint8_t status)
 
 		/* Retry ecred connect */
 		l2cap_ecred_conn_req(echan, i);
-		return;
+		return false;
 	}
 #endif /* defined(CONFIG_BT_L2CAP_ECRED) */
 
@@ -753,10 +765,12 @@ static void l2cap_le_encrypt_change(struct bt_l2cap_chan *chan, uint8_t status)
 		goto fail;
 	}
 
-	return;
+	return false;
 fail:
 	bt_l2cap_chan_remove(chan->conn, chan);
 	l2cap_chan_del(chan);
+
+	return true;
 }
 #endif /* CONFIG_BT_L2CAP_DYNAMIC_CHANNEL */
 
@@ -771,7 +785,10 @@ void bt_l2cap_security_changed(struct bt_conn *conn, uint8_t hci_status)
 
 	SYS_SLIST_FOR_EACH_CONTAINER_SAFE(&conn->channels, chan, next, node) {
 #if defined(CONFIG_BT_L2CAP_DYNAMIC_CHANNEL)
-		l2cap_le_encrypt_change(chan, hci_status);
+		if (l2cap_le_encrypt_change(chan, hci_status)) {
+			/* The channel is its owner's again once released() has run */
+			continue;
+		}
 #endif
 
 		if (chan->ops->encrypt_change) {
@@ -1731,6 +1748,25 @@ static uint16_t l2cap_check_security(struct bt_conn *conn,
 		return BT_L2CAP_LE_SUCCESS;
 	}
 
+	/* Core 7.0 Vol 3 Part C 10.3.3: a TAK meets a requirement only where the profile
+	 * permits it.
+	 */
+	if (bt_conn_le_non_paired(conn) && server->sec_level > BT_SECURITY_L1) {
+		if (!bt_conn_le_tak_encrypted(conn)) {
+			return BT_L2CAP_LE_ERR_ENCRYPTION;
+		}
+
+		if (server->tak) {
+			return BT_L2CAP_LE_SUCCESS;
+		}
+
+		if (server->sec_level > BT_SECURITY_L2) {
+			return BT_L2CAP_LE_ERR_AUTHENTICATION;
+		}
+
+		return BT_L2CAP_LE_ERR_ENCRYPTION;
+	}
+
 	if (conn->sec_level >= server->sec_level) {
 		return BT_L2CAP_LE_SUCCESS;
 	}
@@ -1815,8 +1851,8 @@ static void le_conn_req(struct bt_l2cap *l2cap, uint8_t ident,
 	/* Validate parameters. Requirements are from Core Spec v6.0, Vol 3.A.4.22. Valid credit
 	 * range is from 0 to UINT16_MAX, thus no credit validation is needed.
 	 */
-	if (!IN_RANGE(mtu, L2CAP_LE_MIN_MTU, BT_L2CAP_MAX_MTU) ||
-	    !IN_RANGE(mps, L2CAP_LE_MIN_MPS, BT_L2CAP_MAX_MPS)) {
+	if (!IN_RANGE(mtu, BT_L2CAP_LE_MIN_MTU, BT_L2CAP_MAX_MTU) ||
+	    !IN_RANGE(mps, BT_L2CAP_LE_MIN_MPS, BT_L2CAP_MAX_MPS)) {
 		LOG_ERR("Invalid le conn req params: mtu %u mps %u", mtu, mps);
 		result = BT_L2CAP_LE_ERR_UNACCEPT_PARAMS;
 		goto rsp;
@@ -2162,10 +2198,12 @@ static void le_disconn_req(struct bt_l2cap *l2cap, uint8_t ident,
 			   struct net_buf *buf)
 {
 	struct bt_conn *conn = l2cap->chan.chan.conn;
-	struct bt_l2cap_le_chan *chan;
+	struct bt_l2cap_le_chan *chan = NULL;
 	struct bt_l2cap_disconn_req *req = (void *)buf->data;
 	struct bt_l2cap_disconn_rsp *rsp;
+	struct bt_l2cap_chan *ch = NULL;
 	uint16_t dcid;
+	uint16_t scid;
 
 	if (buf->len != sizeof(*req)) {
 		LOG_ERR("Invalid LE conn req packet size (%u != %zu)",
@@ -2174,18 +2212,47 @@ static void le_disconn_req(struct bt_l2cap *l2cap, uint8_t ident,
 	}
 
 	dcid = sys_le16_to_cpu(req->dcid);
+	scid = sys_le16_to_cpu(req->scid);
 
-	LOG_DBG("dcid 0x%04x scid 0x%04x", dcid, sys_le16_to_cpu(req->scid));
+	LOG_DBG("dcid 0x%04x scid 0x%04x", dcid, scid);
 
-	chan = l2cap_remove_rx_cid(conn, dcid);
-	if (!chan) {
+	/* Lookup, CID checks and removal see one state of the channel list,
+	 * whatever thread adds or removes channels meanwhile
+	 */
+	bt_dev_lock();
+
+	/* Fixed channels are never disconnected */
+	if (L2CAP_LE_CID_IS_DYN(dcid)) {
+		ch = bt_l2cap_le_lookup_rx_cid(conn, dcid);
+	}
+
+	/* The source CID must be the peer's endpoint of the channel, which a
+	 * fixed CID never is
+	 */
+	if ((ch != NULL) && L2CAP_LE_CID_IS_DYN(scid) && (BT_L2CAP_LE_CHAN(ch)->tx.cid == scid)) {
+		chan = BT_L2CAP_LE_CHAN(ch);
+		bt_l2cap_chan_remove(conn, ch);
+	}
+
+	bt_dev_unlock();
+
+	if (ch == NULL) {
 		struct bt_l2cap_cmd_reject_cid_data data;
 
-		data.scid = req->scid;
-		data.dcid = req->dcid;
+		/* Local endpoint first, which is the destination of the request */
+		data.scid = req->dcid;
+		data.dcid = req->scid;
 
 		l2cap_send_reject(conn, ident, BT_L2CAP_REJ_INVALID_CID, &data,
 				  sizeof(data));
+		return;
+	}
+
+	if (chan == NULL) {
+		/* The destination CID names a channel and the source CID does
+		 * not: the request is silently discarded
+		 */
+		LOG_WRN("scid 0x%04x is not the remote endpoint of dcid 0x%04x", scid, dcid);
 		return;
 	}
 
@@ -2251,6 +2318,23 @@ static int l2cap_change_security(struct bt_l2cap_le_chan *chan, uint16_t err)
 }
 
 #if defined(CONFIG_BT_L2CAP_ECRED)
+/* Every channel of the request waits for the security procedure, so that a failed one releases
+ * each of them
+ */
+static void l2cap_ecred_encrypt_pending(struct bt_conn *conn, uint8_t ident)
+{
+	struct bt_l2cap_chan *chan;
+
+	SYS_SLIST_FOR_EACH_CONTAINER(&conn->channels, chan, node) {
+		const struct bt_l2cap_le_chan *le_chan = BT_L2CAP_LE_CHAN(chan);
+
+		if ((le_chan->ident == ident) &&
+		    (le_chan->pending_req == BT_L2CAP_ECRED_CONN_REQ)) {
+			atomic_set_bit(chan->status, BT_L2CAP_STATUS_ENCRYPT_PENDING);
+		}
+	}
+}
+
 static void le_ecred_conn_rsp(struct bt_l2cap *l2cap, uint8_t ident,
 			      struct net_buf *buf)
 {
@@ -2291,6 +2375,7 @@ static void le_ecred_conn_rsp(struct bt_l2cap *l2cap, uint8_t ident,
 
 			/* If security needs changing wait it to be completed */
 			if (!l2cap_change_security(chan, result)) {
+				l2cap_ecred_encrypt_pending(conn, ident);
 				return;
 			}
 			bt_l2cap_chan_remove(conn, &chan->chan);
@@ -2444,8 +2529,8 @@ static void le_conn_rsp(struct bt_l2cap *l2cap, uint8_t ident,
 		 * validation is needed.
 		 */
 		if ((!L2CAP_LE_CID_IS_DYN(dcid) ||
-		     !IN_RANGE(mtu, L2CAP_LE_MIN_MTU, BT_L2CAP_MAX_MTU) ||
-		     !IN_RANGE(mps, L2CAP_LE_MIN_MPS, BT_L2CAP_MAX_MPS))) {
+		     !IN_RANGE(mtu, BT_L2CAP_LE_MIN_MTU, BT_L2CAP_MAX_MTU) ||
+		     !IN_RANGE(mps, BT_L2CAP_LE_MIN_MPS, BT_L2CAP_MAX_MPS))) {
 			LOG_WRN("Invalid conn rsp params: dcid 0x%04x mtu %u mps %u. "
 				"Disconnecting.",
 				dcid, mtu, mps);
@@ -3065,8 +3150,14 @@ static void l2cap_chan_le_recv(struct bt_l2cap_le_chan *chan,
 			l2cap_chan_send_credits(chan, credits);
 		}
 
-		/* A channel that could not give the credits has dropped the SDU */
-		if (bt_l2cap_chan_get_state(&chan->chan) != BT_L2CAP_CONNECTED) {
+		/* Without a buffer for the credits, l2cap_chan_send_credits()
+		 * disconnects the channel and shuts it down, which drops the SDU.
+		 * The channel is still connected if bt_l2cap_chan_disconnect()
+		 * failed, which it can while a request of its own, such as a
+		 * reconfiguration, waits for its response.
+		 */
+		if (bt_l2cap_chan_get_state(&chan->chan) != BT_L2CAP_CONNECTED ||
+		    chan->_sdu == NULL) {
 			return;
 		}
 
@@ -3334,7 +3425,8 @@ static int l2cap_ecred_init(struct bt_conn *conn,
 int bt_l2cap_ecred_chan_connect(struct bt_conn *conn,
 				struct bt_l2cap_chan **chan, uint16_t psm)
 {
-	int i, err;
+	struct net_buf *buf;
+	int n, err;
 
 	LOG_DBG("conn %p chan %p psm 0x%04x", conn, chan, psm);
 
@@ -3347,12 +3439,57 @@ int bt_l2cap_ecred_chan_connect(struct bt_conn *conn,
 		return -EINVAL;
 	}
 
-	/* Init non-null channels */
-	for (i = 0; i < BT_L2CAP_ECRED_CHAN_MAX_PER_REQ; i++) {
-		if (!chan[i]) {
+	for (n = 0; n < BT_L2CAP_ECRED_CHAN_MAX_PER_REQ; n++) {
+		if (chan[n] == NULL) {
 			break;
 		}
+	}
 
+	if (n == 0) {
+		return -EINVAL;
+	}
+
+	/* Wait for the request before the channels are added: disconnect
+	 * processing could free them while the caller waits with them added
+	 */
+	buf = bt_l2cap_ecred_conn_req_alloc(n);
+	if (buf == NULL) {
+		return -ENOMEM;
+	}
+
+	bt_dev_lock();
+	err = bt_l2cap_ecred_chan_connect_req(conn, chan, psm, buf);
+	bt_dev_unlock();
+
+	return err;
+}
+
+int bt_l2cap_ecred_chan_connect_req(struct bt_conn *conn, struct bt_l2cap_chan **chan, uint16_t psm,
+				    struct net_buf *buf)
+{
+	int i, n, err;
+
+	for (n = 0; n < BT_L2CAP_ECRED_CHAN_MAX_PER_REQ; n++) {
+		if (chan[n] == NULL) {
+			break;
+		}
+	}
+
+	if (n == 0) {
+		err = -EINVAL;
+		goto unref;
+	}
+
+	/* Disconnect processing has removed the channels of the connection
+	 * already, or removes them under the host lock once they are added
+	 */
+	if (conn->state != BT_CONN_CONNECTED) {
+		err = -ENOTCONN;
+		goto unref;
+	}
+
+	/* Init non-null channels */
+	for (i = 0; i < n; i++) {
 		err = l2cap_ecred_init(conn, BT_L2CAP_LE_CHAN(chan[i]), psm);
 		if (err < 0) {
 			i--;
@@ -3360,16 +3497,16 @@ int bt_l2cap_ecred_chan_connect(struct bt_conn *conn,
 		}
 	}
 
-	return l2cap_ecred_conn_req(chan, i);
+	l2cap_ecred_conn_req_send(chan, n, buf);
+
+	return 0;
 fail:
 	/* Remove channels added */
 	for (; i >= 0; i--) {
-		if (!chan[i]) {
-			continue;
-		}
-
 		bt_l2cap_chan_remove(conn, chan[i]);
 	}
+unref:
+	net_buf_unref(buf);
 
 	return err;
 }

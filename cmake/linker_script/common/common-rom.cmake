@@ -111,6 +111,10 @@ if(CONFIG_BT_CONN)
   zephyr_iterable_section(NAME bt_conn_cb KVMA RAM_REGION GROUP RODATA_REGION)
 endif()
 
+if(CONFIG_BT_HCI)
+  zephyr_iterable_section(NAME bt_hci_cb KVMA RAM_REGION GROUP RODATA_REGION)
+endif()
+
 zephyr_iterable_section(NAME bt_gatt_service_static KVMA RAM_REGION GROUP RODATA_REGION)
 
 if(CONFIG_BT_MESH)
@@ -189,6 +193,10 @@ zephyr_iterable_section(NAME shell_subcmds KVMA RAM_REGION GROUP RODATA_REGION)
 
 zephyr_iterable_section(NAME shell_dynamic_subcmds KVMA RAM_REGION GROUP RODATA_REGION)
 
+if(CONFIG_PRECISION_TIMING_SHELL)
+  zephyr_iterable_section(NAME precision_timing_shell_entry GROUP RODATA_REGION)
+endif()
+
 zephyr_iterable_section(NAME cfb_font KVMA RAM_REGION GROUP RODATA_REGION)
 
 zephyr_iterable_section(NAME tracing_backend KVMA RAM_REGION GROUP RODATA_REGION)
@@ -232,6 +240,11 @@ endif()
 
 if(CONFIG_COAP_SERVER)
   zephyr_iterable_section(NAME coap_service KVMA RAM_REGION GROUP RODATA_REGION)
+endif()
+
+if(CONFIG_SNMP)
+  zephyr_iterable_section(NAME snmp_object KVMA RAM_REGION GROUP RODATA_REGION)
+  zephyr_iterable_section(NAME snmp_capability KVMA RAM_REGION GROUP RODATA_REGION)
 endif()
 
 if(CONFIG_NET_MGMT)

@@ -1,6 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
 
+config HEXAGON_EVENT_SAVE_CALLEE_REGS
+	bool
+	default y if DEBUG_COREDUMP || EXTRA_EXCEPTION_INFO
+	help
+	  Save r16-r27 in the event frame of fault events, for the coredump
+	  and the fault register dump.
+
 config TEST_EXTRA_STACK_SIZE
 	default 2048
 
@@ -22,6 +29,13 @@ config PRIVILEGED_STACK_SIZE
 	# are reserved as FRAMELIMIT headroom for an event frame.
 	default 2048
 
+config HEXAGON_UTIMER_HZ
+	int "UTIMER frequency in Hz"
+	default 19200000
+	help
+	  Rate of the UTIMER counter used by the timing functions. UTIMER
+	  reads the SoC QTimer, which runs at 19.2 MHz.
+
 config HEXAGON_USER_STACK_ENTRIES
 	int "Linear-map entries per user thread for its own stack"
 	depends on USERSPACE
@@ -33,10 +47,29 @@ config HEXAGON_USER_STACK_ENTRIES
 	  any stack below 64KB. Part of a stack that does not fit faults on access.
 	  Each entry adds 8 bytes to struct k_thread.
 
+config CPU_HAS_HEXAGON_HVX
+	bool
+	help
+	  Selected by SoCs whose CPU has Hexagon Vector eXtensions (HVX).
+
+config HEXAGON_HVX
+	bool "HVX coprocessor support"
+	depends on CPU_HAS_HEXAGON_HVX
+	depends on MULTITHREADING
+	help
+	  Use Hexagon Vector eXtensions (HVX) from application code, which is
+	  built with -mhvx (other libraries must add it themselves). Any
+	  thread can use HVX and keeps its own vector registers across
+	  context switches. hexagon_hvx_release() frees a thread's context.
+	  HVX in an ISR is a fatal error. Each thread grows by about 4 KB.
+	  A thread waits for a context while every one is enabled on another
+	  CPU or owned by a ready thread of higher priority.
+
 if CPU_HAS_MMU
 
 config HEXAGON_MMU
 	bool "Hexagon MMU Support"
+	depends on $(dt_nodelabel_exists,hvm_kernel)
 	select MMU
 	select KERNEL_DIRECT_MAP
 	select SRAM_REGION_PERMISSIONS

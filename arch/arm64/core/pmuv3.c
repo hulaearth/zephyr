@@ -1,10 +1,11 @@
 /*
  * Copyright (c) 2026 Advanced Micro Devices, Inc.
+ * Copyright 2026 Arm Limited and/or its affiliates <open-source-office@arm.com>
  *
  * SPDX-License-Identifier: Apache-2.0
  */
 
-#include <zephyr/arch/pmu.h>
+#include <zephyr/arch/perf_counter.h>
 #include <zephyr/kernel.h>
 #include <zephyr/logging/log.h>
 #include <zephyr/sys/atomic.h>
@@ -13,6 +14,12 @@
 #include <errno.h>
 
 LOG_MODULE_REGISTER(pmu, CONFIG_ARM64_PMUV3_LOG_LEVEL);
+
+static inline bool pmu_logging_allowed(void)
+{
+	/* Immediate backends may block, breaking CPU ownership in atomic PMU operations. */
+	return IS_ENABLED(CONFIG_LOG) && !k_is_in_isr() && arch_cpu_irqs_are_enabled();
+}
 
 /*
  * PMU logical state is per CPU: each core has its own PMU bank, and
@@ -24,6 +31,7 @@ struct pmu_cpu_state {
 	uint32_t idcode;
 	uint32_t cpu_freq_mhz;
 	atomic_t initialized;
+	bool freq_calibration_done;
 };
 
 static struct pmu_cpu_state pmu_state_cpus[CONFIG_MP_MAX_NUM_CPUS];
@@ -69,7 +77,7 @@ static const struct event_info event_names[] = {{PMU_EVT_SW_INCR, "SW_INCR"},
 						{PMU_EVT_TTBR_WRITE_RETIRED, "TTBR_WRITE_RETIRED"},
 						{PMU_EVT_BUS_CYCLES, "BUS_CYCLES"}};
 
-const char *arch_pmu_event_name(uint32_t event)
+const char *arch_perf_counter_event_name(uint32_t event)
 {
 	for (size_t i = 0; i < ARRAY_SIZE(event_names); i++) {
 		if (event_names[i].code == event) {
@@ -77,6 +85,61 @@ const char *arch_pmu_event_name(uint32_t event)
 		}
 	}
 	return "UNKNOWN";
+}
+
+static uint32_t pmu_supported_events(void)
+{
+	uint64_t pmu_ver = (read_id_aa64dfr0_el1() >> 8U) & 0xFU;
+
+	if (pmu_ver == 0U || pmu_ver == 0xFU) {
+		return 0U;
+	}
+
+	/*
+	 * PMCEID0_EL0[31:0] reports support for common event IDs 0x00-0x1f.
+	 * Discovery exposes only supported entries in event_names[]. Events
+	 * covered by PMCEID1_EL0 or PMCEID0_EL0[63:32], and implementation-defined
+	 * events, are not enumerated.
+	 */
+	return (uint32_t)read_pmceid0_el0();
+}
+
+uint32_t arch_perf_counter_num_events(void)
+{
+	uint32_t supported = pmu_supported_events();
+	uint32_t count = 0U;
+
+	for (size_t i = 0U; i < ARRAY_SIZE(event_names); i++) {
+		if ((supported & BIT(event_names[i].code)) != 0U) {
+			count++;
+		}
+	}
+	return count;
+}
+
+int arch_perf_counter_event_get(uint32_t index, struct perf_counter_event_info *info)
+{
+	uint32_t supported;
+
+	if (info == NULL) {
+		return -EINVAL;
+	}
+	supported = pmu_supported_events();
+	/* The index counts supported entries only, so skip unsupported table entries. */
+	for (size_t i = 0U; i < ARRAY_SIZE(event_names); i++) {
+		if ((supported & BIT(event_names[i].code)) == 0U) {
+			continue;
+		}
+		if (index == 0U) {
+			*info = (struct perf_counter_event_info){
+				.event = (perf_counter_evt_t)event_names[i].code,
+				.name = event_names[i].name,
+			};
+			return 0;
+		}
+		index--;
+	}
+	return -EINVAL;
 }
 
 /*
@@ -118,8 +181,10 @@ static void pmu_calibrate_cpu_freq(void)
 	do {
 		cnt_now = read_cntvct_el0();
 		if (--max_spins == 0) {
-			LOG_ERR("CPU frequency calibration timed out "
-				"(virtual counter stalled)");
+			if (pmu_logging_allowed()) {
+				LOG_ERR("CPU frequency calibration timed out "
+					"(virtual counter stalled)");
+			}
 			pmu_curr_state()->cpu_freq_mhz = 0;
 			write_pmcr_el0(pmcr_save);
 			barrier_isync_fence_full();
@@ -142,18 +207,22 @@ static void pmu_calibrate_cpu_freq(void)
 	if (cnt_delta > 0 && cntfrq > 0) {
 		pmu_curr_state()->cpu_freq_mhz =
 			(uint32_t)((pmu_delta * cntfrq) / (cnt_delta * 1000000ULL));
-		LOG_INF("CPU frequency calibrated: %u MHz "
-			"(pmu_delta=%llu, cnt_delta=%llu, cntfrq=%llu)",
-			pmu_curr_state()->cpu_freq_mhz, pmu_delta, cnt_delta, cntfrq);
+		if (pmu_logging_allowed()) {
+			LOG_INF("CPU frequency calibrated: %u MHz "
+				"(pmu_delta=%llu, cnt_delta=%llu, cntfrq=%llu)",
+				pmu_curr_state()->cpu_freq_mhz, pmu_delta, cnt_delta, cntfrq);
+		}
 	} else {
 		pmu_curr_state()->cpu_freq_mhz = 0;
-		LOG_WRN("CPU frequency calibration failed "
-			"(cnt_delta=%llu, cntfrq=%llu)",
-			cnt_delta, cntfrq);
+		if (pmu_logging_allowed()) {
+			LOG_WRN("CPU frequency calibration failed "
+				"(cnt_delta=%llu, cntfrq=%llu)",
+				cnt_delta, cntfrq);
+		}
 	}
 }
 
-int arch_pmu_init(void)
+int arch_perf_counter_init(void)
 {
 	uint64_t pmcr;
 	uint64_t id_aa64dfr0;
@@ -169,16 +238,20 @@ int arch_pmu_init(void)
 	pmu_ver = (id_aa64dfr0 >> 8) & 0xF;
 
 	if (pmu_ver == 0 || pmu_ver == 0xF) {
-		LOG_ERR("PMU not available: ID_AA64DFR0_EL1.PMUver=0x%x "
-			"(not implemented or not visible at this exception level; "
-			"models may omit PMU, or EL2/firmware may trap accesses)",
-			pmu_ver);
+		if (pmu_logging_allowed()) {
+			LOG_ERR("PMU not available: ID_AA64DFR0_EL1.PMUver=0x%x "
+				"(not implemented or not visible at this exception level; "
+				"models may omit PMU, or EL2/firmware may trap accesses)",
+				pmu_ver);
+		}
 		st->num_counters = 0;
 		atomic_set(&st->initialized, 1);
 		return -ENOTSUP;
 	}
 
-	LOG_DBG("PMU version: 0x%x (PMUv3)", pmu_ver);
+	if (pmu_logging_allowed()) {
+		LOG_DBG("PMU version: 0x%x (PMUv3)", pmu_ver);
+	}
 
 	pmcr = read_pmcr_el0();
 
@@ -187,9 +260,11 @@ int arch_pmu_init(void)
 	st->idcode = (pmcr >> PMCR_IDCODE_SHIFT) & PMCR_IDCODE_MASK;
 
 	if (st->num_counters == 0) {
-		LOG_ERR("PMU reports zero event counters (PMCR_EL0=0x%llx); "
-			"may be disabled by firmware/hypervisor",
-			pmcr);
+		if (pmu_logging_allowed()) {
+			LOG_ERR("PMU reports zero event counters (PMCR_EL0=0x%llx); "
+				"may be disabled by firmware/hypervisor",
+				pmcr);
+		}
 		atomic_set(&st->initialized, 1);
 		return -ENOTSUP;
 	}
@@ -214,32 +289,42 @@ int arch_pmu_init(void)
 	write_pmuserenr_el0(0x00UL);
 #endif
 
-	/* Calibrate CPU clock frequency from PMU cycle counter vs system timer */
-	pmu_calibrate_cpu_freq();
-
 	/*
 	 * Publish after all per-CPU fields are committed so other code on this
-	 * CPU can safely read counter count and calibration.
+	 * CPU can safely read the PMU capabilities.
 	 */
 	atomic_set(&st->initialized, 1);
 
-	LOG_INF("PMU initialized: %u counters, implementer=0x%02x, id=0x%02x", st->num_counters,
-		st->implementer, st->idcode);
+	if (pmu_logging_allowed()) {
+		LOG_INF("PMU initialized: %u counters, implementer=0x%02x, id=0x%02x",
+			st->num_counters, st->implementer, st->idcode);
+	}
 
 	return 0;
 }
 
-uint32_t arch_pmu_num_counters(void)
+uint32_t arch_perf_counter_num_counters(void)
 {
 	return pmu_curr_state()->num_counters;
 }
 
-uint32_t arch_pmu_cpu_freq_mhz(void)
+uint32_t arch_perf_counter_cpu_freq_mhz(void)
 {
-	return pmu_curr_state()->cpu_freq_mhz;
+	struct pmu_cpu_state *st = pmu_curr_state();
+
+	if (!atomic_get(&st->initialized) || st->num_counters == 0U) {
+		return 0U;
+	}
+	if (!st->freq_calibration_done) {
+		pmu_calibrate_cpu_freq();
+		/* Cache failed attempts too, since zero MHz is a valid failure result. */
+		st->freq_calibration_done = true;
+	}
+
+	return st->cpu_freq_mhz;
 }
 
-void arch_pmu_get_info(pmu_info_t *info)
+void arch_perf_counter_get_info(perf_counter_info_t *info)
 {
 	struct pmu_cpu_state *st = pmu_curr_state();
 
@@ -251,7 +336,7 @@ void arch_pmu_get_info(pmu_info_t *info)
 	info->idcode = st->idcode;
 }
 
-int arch_pmu_counter_config(uint32_t counter, pmu_evt_t event)
+int arch_perf_counter_config(uint32_t counter, perf_counter_evt_t event)
 {
 	unsigned int key;
 
@@ -275,27 +360,29 @@ int arch_pmu_counter_config(uint32_t counter, pmu_evt_t event)
 	barrier_isync_fence_full();
 	arch_irq_unlock(key);
 
-	LOG_DBG("Counter %u configured for event 0x%02x (%s)", counter, event,
-		arch_pmu_event_name(event));
+	if (pmu_logging_allowed()) {
+		LOG_DBG("Counter %u configured for event 0x%02x (%s)", counter, event,
+			arch_perf_counter_event_name(event));
+	}
 
 	return 0;
 }
 
-void arch_pmu_counter_enable(uint32_t counter)
+void arch_perf_counter_enable(uint32_t counter)
 {
 	if (counter < pmu_curr_state()->num_counters) {
 		write_pmcntenset_el0(BIT(counter));
 	}
 }
 
-void arch_pmu_counter_disable(uint32_t counter)
+void arch_perf_counter_disable(uint32_t counter)
 {
 	if (counter < pmu_curr_state()->num_counters) {
 		write_pmcntenclr_el0(BIT(counter));
 	}
 }
 
-void arch_pmu_counter_enable_all(void)
+void arch_perf_counter_enable_all(void)
 {
 	uint32_t mask = (1U << pmu_curr_state()->num_counters) - 1;
 
@@ -303,12 +390,12 @@ void arch_pmu_counter_enable_all(void)
 	write_pmcntenset_el0(mask | BIT(31));
 }
 
-void arch_pmu_counter_disable_all(void)
+void arch_perf_counter_disable_all(void)
 {
 	write_pmcntenclr_el0(0xFFFFFFFFUL);
 }
 
-uint64_t arch_pmu_counter_read(uint32_t counter)
+uint64_t arch_perf_counter_read(uint32_t counter)
 {
 	unsigned int key;
 	uint64_t value;
@@ -332,7 +419,7 @@ uint64_t arch_pmu_counter_read(uint32_t counter)
 	return value;
 }
 
-void arch_pmu_counter_reset(uint32_t counter)
+void arch_perf_counter_reset(uint32_t counter)
 {
 	unsigned int key;
 
@@ -350,7 +437,7 @@ void arch_pmu_counter_reset(uint32_t counter)
 	arch_irq_unlock(key);
 }
 
-void arch_pmu_counter_reset_all(void)
+void arch_perf_counter_reset_all(void)
 {
 	unsigned int key;
 	uint64_t pmcr;
@@ -366,12 +453,12 @@ void arch_pmu_counter_reset_all(void)
 	arch_irq_unlock(key);
 }
 
-uint64_t arch_pmu_cycle_count(void)
+uint64_t arch_perf_counter_cycle_count(void)
 {
 	return read_pmccntr_el0();
 }
 
-void arch_pmu_cycle_reset(void)
+void arch_perf_counter_cycle_reset(void)
 {
 	unsigned int key;
 	uint64_t pmcr;
@@ -383,7 +470,7 @@ void arch_pmu_cycle_reset(void)
 	arch_irq_unlock(key);
 }
 
-void arch_pmu_start(void)
+void arch_perf_counter_start(void)
 {
 	unsigned int key;
 	uint64_t pmcr;
@@ -398,7 +485,7 @@ void arch_pmu_start(void)
 	write_pmcntenset_el0(BIT(31));
 }
 
-void arch_pmu_stop(void)
+void arch_perf_counter_stop(void)
 {
 	unsigned int key;
 	uint64_t pmcr;
@@ -410,7 +497,7 @@ void arch_pmu_stop(void)
 	arch_irq_unlock(key);
 }
 
-bool arch_pmu_counter_overflow(uint32_t counter)
+bool arch_perf_counter_overflow(uint32_t counter)
 {
 	uint64_t ovsr;
 
@@ -423,7 +510,7 @@ bool arch_pmu_counter_overflow(uint32_t counter)
 	return (ovsr & BIT(counter)) != 0;
 }
 
-void arch_pmu_counter_clear_overflow(uint32_t counter)
+void arch_perf_counter_clear_overflow(uint32_t counter)
 {
 	if (!atomic_get(&pmu_curr_state()->initialized) ||
 	    counter >= pmu_curr_state()->num_counters) {

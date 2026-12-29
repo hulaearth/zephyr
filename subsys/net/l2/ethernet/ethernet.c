@@ -16,6 +16,7 @@ LOG_MODULE_REGISTER(net_ethernet, CONFIG_NET_L2_ETHERNET_LOG_LEVEL);
 #include <zephyr/net/ethernet.h>
 #include <zephyr/net/ethernet_mgmt.h>
 #include <zephyr/net/ethernet_bridge.h>
+#include <zephyr/net/ethernet_8021x.h>
 #if defined(CONFIG_NET_DSA)
 #include <zephyr/net/dsa_core.h>
 #endif
@@ -189,6 +190,22 @@ static inline bool eth_is_vlan_tag_stripped(struct net_if *iface)
 	return (net_eth_get_hw_capabilities(iface) & ETHERNET_HW_VLAN_TAG_STRIP);
 }
 
+/* A priority-tagged frame carries the null VLAN ID (VID 0): its tag holds only
+ * priority information and no VLAN identifier (IEEE 802.1Q, Table 9-2), so
+ * the frame belongs to the interface itself. It is received and sent even
+ * when no VLAN is enabled on that interface.
+ */
+static bool eth_is_priority_tagged(struct net_pkt *pkt)
+{
+	struct net_eth_vlan_hdr *hdr_vlan = (struct net_eth_vlan_hdr *)NET_ETH_HDR(pkt);
+
+	if (pkt->buffer->len < sizeof(struct net_eth_vlan_hdr)) {
+		return false;
+	}
+
+	return net_eth_vlan_get_vid(net_ntohs(hdr_vlan->vlan.tci)) == NET_VLAN_TAG_PRIORITY;
+}
+
 #if defined(CONFIG_NET_IPV4) || defined(CONFIG_NET_IPV6)
 /* Drop packet if it has broadcast destination MAC address but the IP
  * address is not multicast or broadcast address. See RFC 1122 ch 3.3.6
@@ -278,6 +295,16 @@ static int ethernet_mcast_filter_set(struct net_if *iface,
  */
 static K_MUTEX_DEFINE(mcast_lock);
 
+/* Serializes the changes to the L2 multicast addresses, from the address that
+ * is tracked to the device that is told about it, so that a device hears of
+ * the first user of a group and of the last one in the order they came.
+ *
+ * It is taken before mcast_lock, which is released again before a device is
+ * told: a driver may take a lock of its own there, and may read the addresses
+ * back with that lock held, which only takes mcast_lock.
+ */
+static K_MUTEX_DEFINE(mcast_update_lock);
+
 /* A VLAN interface has no receive filter of its own, the groups belong to
  * the Ethernet interface it is attached to.
  */
@@ -336,6 +363,7 @@ int net_eth_mcast_addr_add(struct net_if *iface, const struct net_eth_addr *addr
 		return -ENOTSUP;
 	}
 
+	k_mutex_lock(&mcast_update_lock, K_FOREVER);
 	k_mutex_lock(&mcast_lock, K_FOREVER);
 
 	maddr = ethernet_mcast_addr_find(ctx, addr);
@@ -386,7 +414,7 @@ out:
 	k_mutex_unlock(&mcast_lock);
 
 	/* The device is told about the group only when it is joined by the
-	 * first user, and the filter is programmed with the lock released as
+	 * first user, and the filter is programmed with mcast_lock released as
 	 * the driver may block and may want to read the addresses back.
 	 *
 	 * A controller that has no receive filter passes the group up anyway,
@@ -398,13 +426,15 @@ out:
 	if (program) {
 		ret = ethernet_mcast_filter_set(iface, addr, true);
 		if (ret == -ENOTSUP) {
-			return 0;
+			ret = 0;
 		}
 
 		if (ret < 0) {
 			(void)net_eth_mcast_addr_rm(iface, addr);
 		}
 	}
+
+	k_mutex_unlock(&mcast_update_lock);
 
 	return ret;
 }
@@ -430,6 +460,7 @@ int net_eth_mcast_addr_rm(struct net_if *iface, const struct net_eth_addr *addr)
 		return -ENOTSUP;
 	}
 
+	k_mutex_lock(&mcast_update_lock, K_FOREVER);
 	k_mutex_lock(&mcast_lock, K_FOREVER);
 
 	maddr = ethernet_mcast_addr_find(ctx, addr);
@@ -467,6 +498,8 @@ out:
 			ret = 0;
 		}
 	}
+
+	k_mutex_unlock(&mcast_update_lock);
 
 	return ret;
 }
@@ -577,7 +610,7 @@ static enum net_verdict ethernet_recv(struct net_if *iface,
 	type = net_ntohs(hdr->type);
 
 	if (IS_ENABLED(CONFIG_NET_VLAN) && type == NET_ETH_PTYPE_VLAN) {
-		if (net_eth_is_vlan_enabled(ctx, iface) &&
+		if ((net_eth_is_vlan_enabled(ctx, iface) || eth_is_priority_tagged(pkt)) &&
 		    !eth_is_vlan_tag_stripped(iface)) {
 			struct net_eth_vlan_hdr *hdr_vlan =
 				(struct net_eth_vlan_hdr *)NET_ETH_HDR(pkt);
@@ -685,11 +718,10 @@ static enum net_verdict ethernet_recv(struct net_if *iface,
 			goto drop;
 		}
 
-		/* The packet will be processed further by IP-stack
-		 * when NET_CONTINUE is returned
+		/* NET_CONTINUE leaves the packet to the next handler of the
+		 * protocol type, and to the IP stack after the last one.
 		 */
 		handled = true;
-		break;
 	}
 
 	if (!handled) {
@@ -848,18 +880,7 @@ static inline size_t get_reserve_ll_header_size(bool is_vlan)
 		return 0U;
 	}
 
-#if defined(CONFIG_NET_VLAN) && (CONFIG_NET_VLAN_COUNT == 0)
-	/* When CONFIG_NET_VLAN_COUNT = 0, priority-tagged
-	 * frames are supported on the main Ethernet interface.
-	 */
-	is_vlan = true;
-#endif
-
-	if (is_vlan) {
-		return sizeof(struct net_eth_vlan_hdr);
-	} else {
-		return sizeof(struct net_eth_hdr);
-	}
+	return is_vlan ? sizeof(struct net_eth_vlan_hdr) : sizeof(struct net_eth_hdr);
 }
 
 static struct net_buf *ethernet_fill_header(struct ethernet_context *ctx,
@@ -872,9 +893,9 @@ static struct net_buf *ethernet_fill_header(struct ethernet_context *ctx,
 	size_t hdr_len;
 	bool is_vlan;
 
-	is_vlan = IS_ENABLED(CONFIG_NET_VLAN) &&
-		net_eth_is_vlan_enabled(ctx, iface) &&
-		net_pkt_vlan_tag(pkt) != NET_VLAN_TAG_UNSPEC;
+	is_vlan = IS_ENABLED(CONFIG_NET_VLAN) && (net_pkt_vlan_tag(pkt) != NET_VLAN_TAG_UNSPEC) &&
+		  (net_eth_is_vlan_enabled(ctx, iface) ||
+		   (net_pkt_vlan_tag(pkt) == NET_VLAN_TAG_PRIORITY));
 
 	reserve_ll_header = get_reserve_ll_header_size(is_vlan);
 	if ((reserve_ll_header > 0) && (reserve_ll_header <= net_buf_headroom(pkt->buffer))) {
@@ -1095,6 +1116,16 @@ static int ethernet_send(struct net_if *iface, struct net_pkt *pkt)
 	net_pkt_cursor_init(pkt);
 
 send:
+	/* Whoever queued the frame, and whenever: nothing but EAPOL leaves a port that is
+	 * not authorized.
+	 */
+	if (net_eth_8021x_frame_blocked(iface, pkt)) {
+		NET_DBG("Port of iface %d not authorized, frame not sent",
+			net_if_get_by_iface(iface));
+		ret = -ENETDOWN;
+		goto arp_error;
+	}
+
 	ret = net_l2_send(api->send, dev, iface, pkt);
 	if (ret != 0) {
 		eth_stats_update_errors_tx(iface);
@@ -1199,7 +1230,10 @@ static int ethernet_l2_alloc(struct net_if *iface, struct net_pkt *pkt,
 			     size_t size, enum net_ip_protocol proto,
 			     k_timeout_t timeout)
 {
-	size_t reserve = get_reserve_ll_header_size(false);
+	/* Any packet of the main Ethernet interface can be sent
+	 * priority-tagged, so leave room for a VLAN header.
+	 */
+	size_t reserve = get_reserve_ll_header_size(IS_ENABLED(CONFIG_NET_VLAN));
 	struct ethernet_config config;
 
 	if (IS_ENABLED(CONFIG_NET_L2_ETHERNET_EXTRA_TX_PKT_HEADROOM) &&
@@ -1244,6 +1278,10 @@ static void carrier_on_off(struct k_work *work)
 		ethernet_mgmt_raise_carrier_off_event(ctx->iface);
 		net_if_carrier_off(ctx->iface);
 	}
+
+	if (IS_ENABLED(CONFIG_NET_ETHERNET_8021X)) {
+		net_eth_8021x_carrier_changed(ctx->iface);
+	}
 }
 
 void net_eth_carrier_set(struct net_if *iface, bool carrier_up)
@@ -1253,7 +1291,12 @@ void net_eth_carrier_set(struct net_if *iface, bool carrier_up)
 	NET_ASSERT(ctx != NULL);
 
 	if (atomic_test_and_set_bit_to(&ctx->flags, ETH_CARRIER_UP, carrier_up)) {
-		k_work_submit(&ctx->carrier_work);
+		if (IS_ENABLED(CONFIG_NET_ETHERNET_8021X) && !carrier_up) {
+			/* A loss that is over before the work runs is not seen there */
+			net_eth_8021x_carrier_lost(iface);
+		}
+
+		net_work_submit(&ctx->carrier_work);
 	}
 }
 
@@ -1398,8 +1441,13 @@ void ethernet_init(struct net_if *iface)
 		net_if_flag_set(iface, NET_IF_NO_AUTO_START);
 	}
 
-	ctx->ethernet_l2_flags = NET_L2_MULTICAST;
+	ctx->ethernet_l2_flags = NET_L2_MULTICAST | NET_L2_ETHERNET_FRAMES;
 	ctx->iface = iface;
+
+	if (IS_ENABLED(CONFIG_NET_ETHERNET_8021X)) {
+		net_eth_8021x_init(iface);
+	}
+
 	k_work_init(&ctx->carrier_work, carrier_on_off);
 
 	caps = net_eth_get_hw_capabilities(iface);

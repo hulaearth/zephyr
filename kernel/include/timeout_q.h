@@ -158,9 +158,10 @@ static inline void z_init_thread_timeout(struct _thread_base *thread_base)
 
 extern void z_thread_timeout(struct _timeout *timeout);
 
-static inline k_ticks_t z_add_thread_timeout(struct k_thread *thread, k_timeout_t ticks)
+static inline k_ticks_t z_add_thread_timeout(struct k_thread *thread, _timeout_func_t handler,
+					     k_timeout_t ticks)
 {
-	return z_add_timeout(&thread->base.timeout, z_thread_timeout, ticks);
+	return z_add_timeout(&thread->base.timeout, handler, ticks);
 }
 
 static inline int z_try_abort_thread_timeout(struct k_thread *thread)
@@ -173,7 +174,7 @@ static inline void z_wait_thread_timeout_inflight(struct k_thread *thread)
 	z_timeout_wait_inflight(&thread->base.timeout);
 }
 
-uint32_t z_get_next_timeout_expiry(void);
+k_ticks_t z_get_next_timeout_expiry(void);
 
 k_ticks_t z_timeout_remaining(const struct _timeout *timeout);
 
@@ -184,14 +185,21 @@ k_ticks_t z_timeout_remaining(const struct _timeout *timeout);
 #define z_try_abort_thread_timeout(to) 0
 #define z_wait_thread_timeout_inflight(thread) do {} while (false)
 #define z_is_inactive_timeout(to) 1
-#define z_get_next_timeout_expiry() ((uint32_t) K_TICKS_FOREVER)
+#define z_get_next_timeout_expiry() (K_TICKS_FOREVER)
 #define z_set_timeout_expiry(ticks, is_idle) do {} while (false)
 
-static inline k_ticks_t z_add_thread_timeout(struct k_thread *thread, k_timeout_t ticks)
+static inline k_ticks_t z_add_thread_timeout(struct k_thread *thread, _timeout_func_t handler,
+					     k_timeout_t ticks)
 {
 	ARG_UNUSED(thread);
+	ARG_UNUSED(handler);
 	ARG_UNUSED(ticks);
 	return 0;
+}
+
+static inline void z_thread_timeout(struct _timeout *timeout)
+{
+	ARG_UNUSED(timeout);
 }
 
 #endif /* CONFIG_SYS_CLOCK_EXISTS */

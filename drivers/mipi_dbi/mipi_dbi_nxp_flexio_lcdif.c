@@ -309,7 +309,10 @@ static int mipi_dbi_flexio_lcdif_configure(const struct device *dev,
 	flexioMcuLcdConfig.baudRate_Bps = dbi_config->config.frequency *
 					  lcdif_data->data_bus_width;
 
+#if !(defined(FSL_FEATURE_FLEXIO_HAS_DOZE_MODE_SUPPORT) && \
+		(FSL_FEATURE_FLEXIO_HAS_DOZE_MODE_SUPPORT == 0))
 	flexioMcuLcdConfig.enableInDoze = true;
+#endif
 
 	if (nxp_flexio_get_rate(config->flexio_dev, &clock_freq)) {
 		return -EINVAL;
@@ -339,7 +342,7 @@ static int mipi_dbi_flexio_ldcif_write_display(const struct device *dev,
 					       const struct mipi_dbi_config *dbi_config,
 					       const uint8_t *framebuf,
 					       struct display_buffer_descriptor *desc,
-					       enum display_pixel_format pixfmt)
+					       pixel_format_t pixfmt)
 {
 	const struct mcux_flexio_lcdif_config *config = dev->config;
 	struct mcux_flexio_lcdif_data *lcdif_data = dev->data;
@@ -430,7 +433,7 @@ static int mipi_dbi_flexio_ldcif_write_display(const struct device *dev,
 					       const struct mipi_dbi_config *dbi_config,
 					       const uint8_t *framebuf,
 					       struct display_buffer_descriptor *desc,
-					       enum display_pixel_format pixfmt)
+					       pixel_format_t pixfmt)
 {
 	const struct mcux_flexio_lcdif_config *config = dev->config;
 	struct mcux_flexio_lcdif_data *lcdif_data = dev->data;
@@ -677,7 +680,7 @@ static DEVICE_API(mipi_dbi, mipi_dbi_lcdif_driver_api) = {
 		}									\
 	};										\
 											\
-	struct mcux_flexio_lcdif_config mcux_flexio_lcdif_config_##n = {		\
+	static const struct mcux_flexio_lcdif_config mcux_flexio_lcdif_config_##n = {	\
 		.flexio_lcd_dev = &flexio_mculcd_##n,					\
 		.flexio_dev = DEVICE_DT_GET(DT_INST_PARENT(n)),				\
 		.pincfg = PINCTRL_DT_INST_DEV_CONFIG_GET(n),				\
@@ -693,7 +696,7 @@ static DEVICE_API(mipi_dbi, mipi_dbi_lcdif_driver_api) = {
 			 .inputmux_state = COND_CODE_1(DT_INST_NODE_HAS_PROP(n, mux_states),	\
 				(MUX_STATE_DT_GET(DT_DRV_INST(n))), (NULL)),))			\
 	};										\
-	struct mcux_flexio_lcdif_data mcux_flexio_lcdif_data_##n = {			\
+	static struct mcux_flexio_lcdif_data mcux_flexio_lcdif_data_##n = {		\
 		COND_CODE_1(CONFIG_MIPI_DBI_NXP_FLEXIO_LCDIF_SMARTDMA, (),		\
 			(.dma_tx = {							\
 				.dma_dev = DEVICE_DT_GET(DT_INST_DMAS_CTLR_BY_NAME(n, tx)),	\
@@ -708,7 +711,7 @@ static DEVICE_API(mipi_dbi, mipi_dbi_lcdif_driver_api) = {
 			},))								\
 	};										\
 	DEVICE_DT_INST_DEFINE(n,							\
-		&flexio_lcdif_init,							\
+		flexio_lcdif_init,							\
 		NULL,									\
 		&mcux_flexio_lcdif_data_##n,						\
 		&mcux_flexio_lcdif_config_##n,						\

@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 
 zephyr_library()
-zephyr_library_property(ALLOW_EMPTY TRUE)
 zephyr_library_include_directories(${ZEPHYR_BASE}/subsys/net/l2)
 
 add_subdirectory_ifdef(CONFIG_MDIO mdio)
@@ -55,6 +54,7 @@ zephyr_library_sources_ifdef(CONFIG_ETH_ENC424J600 eth_enc424j600.c)
 zephyr_library_sources_ifdef(CONFIG_ETH_ESP32 eth_esp32.c)
 zephyr_library_sources_ifdef(CONFIG_ETH_GECKO eth_gecko.c)
 zephyr_library_sources_ifdef(CONFIG_ETH_GECKO phy_gecko.c)
+zephyr_library_sources_ifdef(CONFIG_ETH_IPC eth_ipc.c)
 zephyr_library_sources_ifdef(CONFIG_ETH_IVSHMEM eth_ivshmem.c eth_ivshmem_queue.c)
 zephyr_library_sources_ifdef(CONFIG_ETH_LAN865X eth_lan865x.c oa_tc6.c)
 zephyr_library_sources_ifdef(CONFIG_ETH_LAN9250 eth_lan9250.c)

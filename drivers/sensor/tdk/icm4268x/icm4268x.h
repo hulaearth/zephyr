@@ -7,6 +7,7 @@
 #ifndef ZEPHYR_DRIVERS_SENSOR_ICM4268X_H_
 #define ZEPHYR_DRIVERS_SENSOR_ICM4268X_H_
 
+#include <zephyr/drivers/clock_control.h>
 #include <zephyr/drivers/gpio.h>
 #include <zephyr/drivers/sensor.h>
 #include <zephyr/drivers/spi.h>
@@ -126,10 +127,16 @@ static const struct icm4268x_reg_val_pair table_gyro_fs_to_reg[][8] = {
 	},
 };
 
-static inline uint8_t icm4268x_gyro_fs_to_reg(uint16_t dps, enum icm4268x_variant variant)
+static inline uint8_t icm4268x_gyro_fs_to_reg(const struct sensor_value *rad,
+					       enum icm4268x_variant variant)
 {
-	for (uint8_t i = 0 ; i < table_gyro_fs_to_reg_array_size[variant] ; i++) {
-		if (dps * 100000 >= table_gyro_fs_to_reg[variant][i].val) {
+	int64_t req_urad = sensor_value_to_micro(rad);
+
+	for (uint8_t i = 0; i < table_gyro_fs_to_reg_array_size[variant]; i++) {
+		struct sensor_value fs;
+
+		sensor_10udegrees_to_rad(table_gyro_fs_to_reg[variant][i].val, &fs);
+		if (req_urad >= sensor_value_to_micro(&fs)) {
 			return table_gyro_fs_to_reg[variant][i].reg;
 		}
 	}
@@ -424,6 +431,8 @@ struct icm4268x_dev_cfg {
 	struct spi_dt_spec spi;
 	struct gpio_dt_spec gpio_int1;
 	struct gpio_dt_spec gpio_int2;
+	const struct device *clk_dev;
+	clock_control_subsys_t clk_subsys;
 };
 
 /**

@@ -7,7 +7,7 @@
 #define DT_DRV_COMPAT maxim_ds2485
 
 /**
- * @brief Driver for the Analog Devices DS2485 1-Wire Master
+ * @brief Driver for the Analog Devices DS2485 1-Wire controller
  */
 
 #include "w1_ds2477_85_common.h"
@@ -77,7 +77,7 @@ static int w1_ds2485_init(const struct device *dev)
 	const struct w1_ds2477_85_config *cfg = dev->config;
 
 	if (!device_is_ready(cfg->i2c_spec.bus)) {
-		LOG_ERR("%s is not ready", cfg->i2c_spec.bus->name);
+		LOG_ERR_DEVICE_NOT_READY(cfg->i2c_spec.bus);
 		return -ENODEV;
 	}
 
@@ -107,7 +107,7 @@ static DEVICE_API(w1, w1_ds2485_driver_api) = {
 						ds2485_w1_script_cmd);         \
 	                                                                       \
 	static struct w1_ds2477_85_data w1_ds2477_85_data_##inst = {};         \
-	DEVICE_DT_INST_DEFINE(inst, &w1_ds2485_init, NULL,                     \
+	DEVICE_DT_INST_DEFINE(inst, w1_ds2485_init, NULL,                      \
 			      &w1_ds2477_85_data_##inst,                       \
 			      &w1_ds2477_85_cfg_##inst, POST_KERNEL,           \
 			      CONFIG_W1_INIT_PRIORITY, &w1_ds2485_driver_api);

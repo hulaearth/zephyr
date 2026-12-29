@@ -441,6 +441,7 @@ static DEVICE_API(video, video_renesas_ra_ceu_driver_api) = {
 	static void video_renesas_ra_ceu_irq_config_func##inst(const struct device *dev)           \
 	{                                                                                          \
 		R_ICU->IELSR[DT_INST_IRQ_BY_NAME(inst, ceui, irq)] = EVENT_CEU_INT(inst);          \
+		BSP_ASSIGN_EVENT_TO_CURRENT_CORE(EVENT_CEU_INT(inst));                             \
 		IRQ_CONNECT(DT_INST_IRQ_BY_NAME(inst, ceui, irq),                                  \
 			    DT_INST_IRQ_BY_NAME(inst, ceui, priority), ceu_isr, NULL, 0);          \
 		irq_enable(DT_INST_IRQ_BY_NAME(inst, ceui, irq));                                  \
@@ -527,7 +528,7 @@ static DEVICE_API(video, video_renesas_ra_ceu_driver_api) = {
 		.fsp_extend_cfg = &video_renesas_ra_ceu_fsp_extend_cfg##inst,                      \
 	};                                                                                         \
                                                                                                    \
-	DEVICE_DT_INST_DEFINE(inst, &video_renesas_ra_ceu_init, NULL,                              \
+	DEVICE_DT_INST_DEFINE(inst, video_renesas_ra_ceu_init, NULL,                               \
 			      &video_renesas_ra_ceu_data##inst,                                    \
 			      &video_renesas_ra_ceu_config##inst, POST_KERNEL,                     \
 			      CONFIG_VIDEO_INIT_PRIORITY, &video_renesas_ra_ceu_driver_api);       \

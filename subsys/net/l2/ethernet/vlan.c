@@ -380,7 +380,10 @@ int net_eth_vlan_enable(struct net_if *iface, uint16_t tag)
 		return -EPERM;
 	}
 
-	if (tag >= NET_VLAN_TAG_UNSPEC) {
+	/* VID 0 marks a priority-tagged frame and VID 0xFFF is reserved
+	 * (IEEE 802.1Q, Table 9-2), so neither can identify a VLAN.
+	 */
+	if (tag == NET_VLAN_TAG_PRIORITY || tag >= NET_VLAN_TAG_UNSPEC) {
 		return -EBADF;
 	}
 
@@ -674,7 +677,7 @@ static void vlan_iface_init(struct net_if *iface)
 
 	net_virtual_set_name(iface, "not attached");
 
-	(void)net_virtual_set_flags(ctx->iface, NET_L2_MULTICAST);
+	(void)net_virtual_set_flags(ctx->iface, NET_L2_MULTICAST | NET_L2_ETHERNET_FRAMES);
 }
 
 #endif /* CONFIG_NET_VLAN_COUNT > 0 */

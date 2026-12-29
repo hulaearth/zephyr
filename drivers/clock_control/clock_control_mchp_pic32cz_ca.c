@@ -188,6 +188,15 @@ struct clock_mchp_config {
 
 	/* Timeout in milliseconds to wait for clock to turn on */
 	uint32_t on_timeout_ms;
+
+	/* Automatic wait state enable for a flash read operation */
+	uint8_t flash_auto_wait_state_en;
+
+	/* Number of wait states for a flash read operation */
+	uint8_t flash_wait_states;
+
+	/* Address wait state enable for a flash read operation */
+	uint8_t flash_address_wait_state_en;
 };
 
 /* clock driver data structure. */
@@ -1532,6 +1541,14 @@ void clock_dpll_init(const struct device *dev, struct clock_dpll_init *dpll_init
 		}
 	}
 
+	if ((*(&oscctrl_regs->OSCCTRL_PLL0CTRL + (inst * DPLLREG_OFFSET)) &
+	     OSCCTRL_PLL0CTRL_ENABLE_Msk) != 0) {
+		LOG_INF("%s: skipping dpll_%d_init, as the DPLL is already running", __func__,
+			inst);
+		data->dpll_on_request |= BIT(inst);
+		return;
+	}
+
 	/* DPLLFBDIV, access DPLL0 or DPLL1 registers based on inst and offset */
 	/* macro value is same for both DPLL0 and DPLL1 */
 	val32 = *(&oscctrl_regs->OSCCTRL_PLL0FBDIV + (inst * DPLLREG_OFFSET));
@@ -1586,7 +1603,7 @@ void clock_dpll_out_init(const struct device *dev, struct clock_dpll_out_init *d
 	struct clock_mchp_data *data = dev->data;
 	oscctrl_registers_t *oscctrl_regs = config->oscctrl_regs;
 
-	uint32_t val32, pos_postdiv;
+	uint32_t val32, pos_postdiv, pos_en;
 	int inst = dpll_out_init->subsys.bits.inst;
 	int pll;
 
@@ -1598,9 +1615,20 @@ void clock_dpll_out_init(const struct device *dev, struct clock_dpll_out_init *d
 	}
 
 	pos_postdiv = (inst % PLLOUT_COUNT) * PLLOUT_POSTDIV_SPAN;
+	pos_en = (((inst % PLLOUT_COUNT) + 1) * PLLOUT_POSTDIV_SPAN) - 1;
 
 	/* same macro for both DPLL0 and DPLL1 */
 	pll = inst / PLLOUT_COUNT;
+	if (((*(&oscctrl_regs->OSCCTRL_PLL0CTRL + (pll * DPLLREG_OFFSET)) &
+	      OSCCTRL_PLL0CTRL_ENABLE_Msk) != 0) &&
+	    ((*(&oscctrl_regs->OSCCTRL_PLL0POSTDIVA + (pll * DPLLREG_OFFSET)) & BIT(pos_en)) !=
+	     0)) {
+		LOG_INF("%s: skipping dpll_%d_out_%d_init, as the output is already enabled",
+			__func__, pll, inst % PLLOUT_COUNT);
+		data->gclkgen_src_on_status |= BIT(CLOCK_MCHP_GCLK_SRC_DPLL0_CLKOUT0 + inst);
+		return;
+	}
+
 	val32 = *(&oscctrl_regs->OSCCTRL_PLL0POSTDIVA + (pll * DPLLREG_OFFSET)) &
 		~(PLLPOSTDIV_Msk << pos_postdiv);
 	val32 |= (dpll_out_init->output_division_factor << pos_postdiv);
@@ -1938,6 +1966,19 @@ static int clock_mchp_init(const struct device *dev)
 	const struct clock_mchp_config *config = dev->config;
 	struct clock_mchp_data *data = dev->data;
 
+	uint32_t val32;
+
+	/* Program flash wait states, before configuring clock frequencies */
+	val32 = FCR_REGS->FCR_CTRLA;
+	val32 &= ~FCR_CTRLA_ADRWS_Msk;
+	val32 |= FCR_CTRLA_ADRWS(config->flash_address_wait_state_en);
+	if (config->flash_auto_wait_state_en == 0) {
+		/* Automatic wait states are enabled at reset, use FWS instead */
+		val32 &= ~(FCR_CTRLA_AUTOWS_Msk | FCR_CTRLA_FWS_Msk);
+		val32 |= FCR_CTRLA_FWS(config->flash_wait_states);
+	}
+	FCR_REGS->FCR_CTRLA = val32;
+
 	DT_FOREACH_CHILD(DT_NODELABEL(mclkdomain), CLOCK_MCHP_ITERATE_MCLKDOMAIN);
 
 	/* iteration-1 */
@@ -1986,6 +2027,10 @@ static DEVICE_API(clock_control, clock_mchp_driver_api) = {
 #define CLOCK_MCHP_CONFIG_DEFN()                                                                   \
 	static const struct clock_mchp_config clock_config = {                                     \
 		.on_timeout_ms = DT_PROP_OR(CLOCK_NODE, on_timeout_ms, 5),                         \
+		.flash_auto_wait_state_en = DT_PROP_OR(CLOCK_NODE, flash_auto_wait_state_en, 1),   \
+		.flash_wait_states = DT_PROP_OR(CLOCK_NODE, flash_wait_states, 0),                 \
+		.flash_address_wait_state_en =                                                     \
+			DT_PROP_OR(CLOCK_NODE, flash_address_wait_state_en, 0),                    \
 		.mclk_regs = (mclk_registers_t *)DT_REG_ADDR_BY_NAME(CLOCK_NODE, mclk),            \
 		.oscctrl_regs = (oscctrl_registers_t *)DT_REG_ADDR_BY_NAME(CLOCK_NODE, oscctrl),   \
 		.osc32kctrl_regs =                                                                 \

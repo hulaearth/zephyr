@@ -33,6 +33,7 @@
 		zephyr,flash = &flash0;
 		zephyr,console = &lpuart1;
 		zephyr,shell-uart = &lpuart1;
+		zephyr,system-timer-companion = &lptmr0;
 		zephyr,crc = &crc;
 	};
 
@@ -143,6 +144,14 @@
 	status = "okay";
 };
 
+&tsi0 {
+	channel-mask = <0x00c00000>;
+	input-codes = <INPUT_KEY_2 INPUT_KEY_3>;
+	pinctrl-0 = <&tsi0_default>;
+	pinctrl-names = "default";
+	status = "okay";
+};
+
 &gpiob {
 	status = "okay";
 };
@@ -160,6 +169,15 @@
 };
 
 &edma {
+	status = "okay";
+};
+
+&lptmr0 {
+	clock-frequency = <32768>;
+	clk-source = <2>;
+};
+
+&osc32 {
 	status = "okay";
 };
 
@@ -209,4 +227,13 @@
 			label = "storage";
 		};
 	};
+};
+
+&lpit0 {
+	status = "okay";
+};
+
+&rtc {
+	clock-source = "RTC";
+	status = "okay";
 };

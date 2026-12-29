@@ -190,7 +190,7 @@ menu "On board MCUboot operation mode"
 choice MCUBOOT_BOOTLOADER_MODE
 	prompt "Application assumed MCUboot mode of operation"
 	# Should be removed if board dts is updated
-	default MCUBOOT_BOOTLOADER_MODE_SWAP_USING_MOVE if SOC_FAMILY_ESPRESSIF_ESP32
+	default MCUBOOT_BOOTLOADER_MODE_SWAP_USING_MOVE if SOC_FAMILY_ESPRESSIF
 	default MCUBOOT_BOOTLOADER_MODE_SWAP_USING_OFFSET
 	help
 	  Informs application build on assumed MCUboot mode of operation.
@@ -368,6 +368,18 @@ config MCUBOOT_BOOTLOADER_USES_SHA512
 	help
 	  MCUboot has been compiled to verify images using SHA512.
 
+config MCUBOOT_ACTIVE_SLOT_FROM_BLINFO
+	bool "Determine active slot from MCUboot blinfo retention data"
+	default y if MCUBOOT_BOOTLOADER_MODE_RAM_LOAD || \
+		MCUBOOT_BOOTLOADER_MODE_RAM_LOAD_WITH_REVERT
+	depends on RETENTION_BOOTLOADER_INFO_TYPE_MCUBOOT
+	depends on RETENTION_BOOTLOADER_INFO_OUTPUT_FUNCTION
+	help
+	  When enabled, the active image slot number is determined by reading the
+	  BLINFO_RUNNING_SLOT entry from blinfo retention area. This is necessary
+	  for MCUboot modes where the running slot cannot be inferred from
+	  the zephyr,code-partition chosen node alone.
+
 config MCUBOOT_BOOTLOADER_SIGNATURE_TYPE_PURE
 	bool "Signature is verified over an image rather than sha of an image"
 	help
@@ -448,6 +460,19 @@ config MCUBOOT_BOOT_MAX_ALIGN
 	  Allow to override the programmable flash block alignment size.
 	  By default it's set to the maximum of the write block size of
 	  the chosen zephyr,flash node and 8.
+
+config MCUBOOT_LEGACY_SWAP_OVERHEAD
+	bool "Legacy (2.5 and earlier) swap overhead calculation"
+	depends on MCUBOOT_BOOTLOADER_MODE_OVERWRITE_ONLY || MCUBOOT_BOOTLOADER_MODE_RAM_LOAD || \
+		MCUBOOT_BOOTLOADER_MODE_RAM_LOAD_WITH_REVERT || \
+		MCUBOOT_BOOTLOADER_MODE_DIRECT_XIP || \
+		MCUBOOT_BOOTLOADER_MODE_DIRECT_XIP_WITH_REVERT
+	help
+	  MCUboot versions 2.5 and earlier wrongly include the size of a swap area in calculations,
+	  which limit the maximum size that an image in a slot can be and puts the status flags
+	  before this area. This Kconfig should only be enabled to retain compatibility with
+	  MCUboot/MCUboot images built against MCUboot 2.5 or older as it will reserve space that
+	  is never usable.
 
 config APP_LINK_WITH_MCUBOOT_BOOTUTIL
 	bool "Link 'app' with MCUboot bootutil library"

@@ -49,7 +49,7 @@ static k_tid_t tracing_thread_tid;
 static struct k_thread tracing_thread;
 static struct k_timer tracing_thread_timer;
 static K_SEM_DEFINE(tracing_thread_sem, 0, 1);
-static K_THREAD_STACK_DEFINE(tracing_thread_stack,
+static K_KERNEL_STACK_DEFINE(tracing_thread_stack,
 			CONFIG_TRACING_THREAD_STACK_SIZE);
 
 static void tracing_thread_func(void *dummy1, void *dummy2, void *dummy3)
@@ -129,7 +129,7 @@ static int tracing_init(void)
 		     tracing_thread_timer_expiry_fn, NULL);
 
 	k_thread_create(&tracing_thread, tracing_thread_stack,
-			K_THREAD_STACK_SIZEOF(tracing_thread_stack),
+			K_KERNEL_STACK_SIZEOF(tracing_thread_stack),
 			tracing_thread_func, NULL, NULL, NULL,
 			K_LOWEST_APPLICATION_THREAD_PRIO, 0, K_NO_WAIT);
 	k_thread_name_set(&tracing_thread, TRACING_THREAD_NAME);
@@ -151,10 +151,13 @@ SYS_INIT(tracing_init, TRACING_INIT_LEVEL, CONFIG_TRACING_INIT_PRIORITY);
 
 /* At PRE_KERNEL_2 the system timer initializes at the same level; tracing must
  * run after it or k_cycle_get_32() is not yet ticking and event timestamps are
- * invalid. Every in-tree timer registers sys_clock_driver_init() at PRE_KERNEL_2
- * with SYSTEM_CLOCK_INIT_PRIORITY, so require a strictly higher tracing priority.
+ * invalid when CONFIG_TRACING_CTF_TIMESTAMP is enabled. Every in-tree timer
+ * registers sys_clock_driver_init() at PRE_KERNEL_2 with
+ * SYSTEM_CLOCK_INIT_PRIORITY, so require a strictly higher tracing priority.
  */
-#if defined(CONFIG_TRACING_INIT_LEVEL_PRE_KERNEL_2) && defined(CONFIG_SYS_CLOCK_EXISTS)
+#if defined(CONFIG_TRACING_INIT_LEVEL_PRE_KERNEL_2) && \
+    defined(CONFIG_SYS_CLOCK_EXISTS) && \
+    defined(CONFIG_TRACING_CTF_TIMESTAMP)
 BUILD_ASSERT(CONFIG_TRACING_INIT_PRIORITY > CONFIG_SYSTEM_CLOCK_INIT_PRIORITY,
 	     "Tracing at PRE_KERNEL_2 must init after the system timer: set "
 	     "TRACING_INIT_PRIORITY > SYSTEM_CLOCK_INIT_PRIORITY for valid timestamps");

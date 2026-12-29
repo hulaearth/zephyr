@@ -96,6 +96,7 @@ tests:
       - rzg3s_smarc/r9a08g045s33gbg/cm33
   drivers.can.build_all.sam0:
     platform_allow:
+      - pic32cx_sg41_cult
       - samc21n_xpro
   drivers.can.build_all.sam:
     platform_allow:
@@ -116,6 +117,19 @@ tests:
       - SHIELD=tcan4550evm
     platform_allow:
       - frdm_k64f
+  drivers.can.build_all.xilinx_canfd:
+    platform_allow:
+      - versalnet_rpu
   drivers.can.build_all.xmc4xxx:
     platform_allow:
       - xmc47_relax_kit
+  # Test definition for CAN transceiver drivers.
+  drivers.can.build_all.transceivers:
+    extra_configs:
+      - CONFIG_MFD=y
+      - CONFIG_SPI=y
+    extra_dtc_overlay_files:
+      - transceivers.overlay
+    platform_allow:
+      - native_sim
+      - native_sim/native/64

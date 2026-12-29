@@ -1,5 +1,5 @@
 /*
- * Copyright 2019, 2023, 2025 NXP
+ * Copyright 2019, 2023, 2025-2026 NXP
  *
  * SPDX-License-Identifier: Apache-2.0
  */
@@ -20,6 +20,7 @@
 		sw0 = &user_button;
 		mcuboot-button0 = &user_button;
 		rtc = &counter_rtc;
+		watchdog0 = &wdog0;
 	};
 
 	chosen {
@@ -48,7 +49,7 @@
 
 		user_button: button-1 {
 			label = "User SW4";
-			gpios = <&gpio2 9 GPIO_ACTIVE_LOW>;
+			gpios = <&gpio2 9 (GPIO_ACTIVE_LOW | GPIO_PULL_UP)>;
 			zephyr,code = <INPUT_KEY_0>;
 		};
 	};
@@ -207,5 +208,9 @@ zephyr_udc0: &usb1 {
 };
 
 &counter_rtc {
+	status = "okay";
+};
+
+&wdog0 {
 	status = "okay";
 };

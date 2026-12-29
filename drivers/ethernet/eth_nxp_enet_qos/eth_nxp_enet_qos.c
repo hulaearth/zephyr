@@ -68,7 +68,7 @@ static bool rx_timestamp_descriptors_ready(volatile union nxp_enet_qos_rx_desc *
 }
 #endif
 
-K_THREAD_STACK_DEFINE(enet_qos_rx_stack, CONFIG_ETH_NXP_ENET_QOS_RX_THREAD_STACK_SIZE);
+K_KERNEL_STACK_DEFINE(enet_qos_rx_stack, CONFIG_ETH_NXP_ENET_QOS_RX_THREAD_STACK_SIZE);
 static struct k_work_q rx_work_queue;
 
 static int rx_queue_init(void)
@@ -77,7 +77,7 @@ static int rx_queue_init(void)
 
 	k_work_queue_init(&rx_work_queue);
 	k_work_queue_start(&rx_work_queue, enet_qos_rx_stack,
-			   K_THREAD_STACK_SIZEOF(enet_qos_rx_stack),
+			   K_KERNEL_STACK_SIZEOF(enet_qos_rx_stack),
 			   K_PRIO_COOP(CONFIG_ETH_NXP_ENET_QOS_RX_THREAD_PRIORITY),
 			   &cfg);
 
@@ -278,6 +278,9 @@ static void eth_nxp_enet_qos_phy_cb(const struct device *phy,
 		struct phy_link_state *state, void *eth_dev)
 {
 	const struct device *dev = eth_dev;
+
+	DEVICE_DT_INST_ASSUME_ANY(dev);
+
 	const struct nxp_enet_qos_mac_config *config = dev->config;
 	struct nxp_enet_qos_mac_data *data = dev->data;
 	enet_qos_t *base = config->module.base;
@@ -325,7 +328,7 @@ static void eth_nxp_enet_qos_phy_cb(const struct device *phy,
 		mac_configuration &= ~ENET_QOS_REG_PREP(MAC_CONFIGURATION, DM, 0b1);
 	}
 
-#if defined(CONFIG_NET_CHECKSUM_OFFLOAD)
+#if defined(CONFIG_NET_RX_CHECKSUM_OFFLOAD)
 	/* IPC enables the receive checksum offload engine, which
 	 * verifies the IPv4 header and the TCP, UDP and ICMP payload
 	 * checksums of incoming frames over both IPv4 and IPv6.
@@ -343,6 +346,9 @@ static void eth_nxp_enet_qos_phy_cb(const struct device *phy,
 static void eth_nxp_enet_qos_iface_init(struct net_if *iface)
 {
 	const struct device *dev = net_if_get_device(iface);
+
+	DEVICE_DT_INST_ASSUME_ANY(dev);
+
 	struct nxp_enet_qos_mac_data *data = dev->data;
 	const struct nxp_enet_qos_mac_config *config = dev->config;
 
@@ -365,6 +371,8 @@ static void eth_nxp_enet_qos_iface_init(struct net_if *iface)
 
 static int eth_nxp_enet_qos_tx(const struct device *dev, struct net_pkt *pkt)
 {
+	DEVICE_DT_INST_ASSUME_ANY(dev);
+
 	const struct nxp_enet_qos_mac_config *config = dev->config;
 	struct nxp_enet_qos_mac_data *data = dev->data;
 	struct nxp_enet_qos_tx_data *tx = &data->tx;
@@ -600,8 +608,11 @@ static enum ethernet_hw_caps eth_nxp_enet_qos_get_capabilities(const struct devi
 {
 	enum ethernet_hw_caps caps = ETHERNET_LINK_100BASE | ETHERNET_LINK_10BASE;
 
-#if defined(CONFIG_NET_CHECKSUM_OFFLOAD)
-	caps |= ETHERNET_HW_TX_CHKSUM_OFFLOAD | ETHERNET_HW_RX_CHKSUM_OFFLOAD;
+#if defined(CONFIG_NET_TX_CHECKSUM_OFFLOAD)
+	caps |= ETHERNET_HW_TX_CHKSUM_OFFLOAD;
+#endif
+#if defined(CONFIG_NET_RX_CHECKSUM_OFFLOAD)
+	caps |= ETHERNET_HW_RX_CHKSUM_OFFLOAD;
 #endif
 
 #if defined(CONFIG_NET_VLAN)
@@ -653,6 +664,9 @@ static void eth_nxp_enet_qos_rx(struct k_work *work)
 	struct nxp_enet_qos_mac_data *data =
 		CONTAINER_OF(rx_data, struct nxp_enet_qos_mac_data, rx);
 	const struct device *dev = net_if_get_device(data->iface);
+
+	DEVICE_DT_INST_ASSUME_ANY(dev);
+
 	volatile union nxp_enet_qos_rx_desc *desc_arr = data->rx.descriptors;
 	uint32_t desc_idx = rx_data->next_desc_idx;
 	volatile union nxp_enet_qos_rx_desc *desc = &desc_arr[desc_idx];
@@ -851,6 +865,8 @@ next:
 
 static void eth_nxp_enet_qos_isr(const struct device *dev)
 {
+	DEVICE_DT_INST_ASSUME_ANY(dev);
+
 	const struct nxp_enet_qos_mac_config *config = dev->config;
 	struct nxp_enet_qos_mac_data *data = dev->data;
 	struct nxp_enet_qos_rx_data *rx_data = &data->rx;
@@ -1166,6 +1182,8 @@ static inline void nxp_enet_unique_mac(uint8_t *mac_addr)
 
 static int eth_nxp_enet_qos_init(const struct device *dev)
 {
+	DEVICE_DT_INST_ASSUME_ANY(dev);
+
 	const struct nxp_enet_qos_mac_config *config = dev->config;
 	struct nxp_enet_qos_mac_data *data = dev->data;
 	enet_qos_t *base = config->module.base;
@@ -1262,6 +1280,8 @@ static int eth_nxp_enet_qos_init(const struct device *dev)
 static const struct device *eth_nxp_enet_qos_get_phy(const struct device *dev,
 						     struct net_if *iface __unused)
 {
+	DEVICE_DT_INST_ASSUME_ANY(dev);
+
 	const struct nxp_enet_qos_mac_config *config = dev->config;
 
 	return config->phy_dev;
@@ -1271,6 +1291,8 @@ static const struct device *eth_nxp_enet_qos_get_phy(const struct device *dev,
 static const struct device *eth_nxp_enet_qos_get_ptp_clock(const struct device *dev,
 							   struct net_if *iface __unused)
 {
+	DEVICE_DT_INST_ASSUME_ANY(dev);
+
 	const struct nxp_enet_qos_mac_config *config = dev->config;
 
 	return config->ptp_clock;
@@ -1282,6 +1304,8 @@ static int eth_nxp_enet_qos_set_config(const struct device *dev,
 			       enum ethernet_config_type type,
 			       const struct ethernet_config *cfg)
 {
+	DEVICE_DT_INST_ASSUME_ANY(dev);
+
 	const struct nxp_enet_qos_mac_config *config = dev->config;
 	struct nxp_enet_qos_mac_data *data = dev->data;
 	enet_qos_t *base = config->module.base;

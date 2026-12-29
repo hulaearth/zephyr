@@ -1,5 +1,5 @@
 /*
- * Copyright 2024-2026 NXP
+ * SPDX-FileCopyrightText: Copyright 2024-2026 NXP
  *
  * SPDX-License-Identifier: Apache-2.0
  */
@@ -16,6 +16,15 @@
 / {
 	chosen {
 		zephyr,flash-controller = &ftfe;
+	};
+
+	clocks {
+		osc32: osc32 {
+			compatible = "fixed-clock";
+			clock-frequency = <32768>;
+			#clock-cells = <0>;
+			status = "disabled";
+		};
 	};
 
 	cpus {
@@ -264,11 +273,11 @@
 		};
 
 		tsi0: tsi@40045000 {
-			compatible = "nxp,tsi";
+			compatible = "nxp,tsi-input";
 			reg = <0x40045000 0x1000>;
 			interrupts = <24 0>;
 			clocks = <&scg KINETIS_SCG_BUS_CLK>;
-			status = "okay";
+			status = "disabled";
 		};
 
 		porta: pinmux@40049000 {

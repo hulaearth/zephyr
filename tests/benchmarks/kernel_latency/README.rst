@@ -67,6 +67,14 @@ Suite / benchmark                    Operation
 ``condvar.signal_wake_switch``       signal a waiting higher priority thread
                                      with the mutex released, until that
                                      thread runs
+``irq.offload_round_trip``           ``irq_offload()`` of a handler that does
+                                     nothing
+``irq.offload_entry``                from ``irq_offload()`` to its handler
+                                     running
+``irq.offload_exit``                 from the handler to the interrupted
+                                     thread running again
+``irq.offload_wake_switch``          give from the handler to a blocked higher
+                                     priority thread, until that thread runs
 ===================================  ==========================================
 
 Running
@@ -121,6 +129,35 @@ further out.
 The cold cost is reported for every benchmark, and in CSV output it is a
 row of its own.
 
+Comparing two trees
+*******************
+
+:file:`scripts/kernel_latency_regression.py` reads the percentile rows twister
+recorded for two runs and reports, per platform and per ready queue
+algorithm, which benchmarks moved:
+
+.. code-block:: console
+
+   scripts/twister -p qemu_x86 -T tests/benchmarks/kernel_latency --outdir base-run
+   # apply the change under test
+   scripts/twister -p qemu_x86 -T tests/benchmarks/kernel_latency --outdir pr-run
+   tests/benchmarks/kernel_latency/scripts/kernel_latency_regression.py \
+       --twister-json pr-run/twister.json --baseline-twister-json base-run/twister.json
+
+By default the median is compared, and a benchmark that moved by less than two
+percent is reported as unchanged; ``--statistic`` and ``--threshold`` change
+that, ``--markdown`` writes the comparison as a table, and ``--save`` and
+``--baseline`` keep a run around as a baseline file instead of a whole twister
+report.
+
+On the QEMU targets the comparison is exact. They run in icount mode, where the
+cycle counter advances with executed instructions, so a given binary reports
+the same numbers on every run and on every host, and a benchmark that moved is
+a path that executes a different number of instructions. The
+:file:`.github/workflows/kernel-perf.yml` workflow uses that to measure every
+pull request that touches the kernel against the branch it targets, on one
+QEMU target per architecture, and posts the result on the pull request.
+
 Notes
 *****
 
@@ -140,5 +177,8 @@ Notes
   counter with host time rather than with emulated instructions, so numbers
   taken there are useful for comparing operations against each other and
   useless as absolute figures. Take them on hardware.
+* The ``irq`` spans include the cost of ``irq_offload()`` itself, which
+  installs the handler and raises the interrupt. It is the same on every run,
+  so the numbers still show changes to the interrupt entry and exit code.
 * Userspace variants of these operations, which ``latency_measure``
   reports, are not covered yet.

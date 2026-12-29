@@ -29,16 +29,20 @@ LOG_MODULE_REGISTER(conn_mgr, CONFIG_NET_CONNECTION_MANAGER_LOG_LEVEL);
 #define THREAD_PRIORITY K_PRIO_PREEMPT(7)
 #endif
 
-static K_THREAD_STACK_DEFINE(conn_mgr_mon_stack,
+static K_KERNEL_STACK_DEFINE(conn_mgr_mon_stack,
 			     CONFIG_NET_CONNECTION_MANAGER_MONITOR_STACK_SIZE);
 static struct k_thread conn_mgr_mon_thread;
 
 /* Internal state array tracking readiness, flags, and other state information for all available
  * ifaces. Note that indexing starts at 0, whereas Zephyr iface indices start at 1.
  * conn_mgr_mon_get_if_by_index and conn_mgr_get_index_for_if are used to go back and forth between
- * iface_states indices and Zephyr iface pointers.
+ * iface_states indices and Zephyr iface pointers. Ifaces with an index above CONN_MGR_IFACE_MAX
+ * are not tracked.
  */
 static uint16_t iface_states[CONN_MGR_IFACE_MAX];
+
+/* Changes recorded by conn_mgr_mon_iface_changed, not yet applied to iface_states */
+static atomic_t iface_changes[CONN_MGR_IFACE_MAX];
 
 /* Tracks the most recent total quantity of L4-ready ifaces (any, IPv4, IPv6) */
 static uint16_t last_ready_count;
@@ -72,11 +76,6 @@ K_MUTEX_DEFINE(conn_mgr_mon_lock);
 /* Signaled when a flag is gained */
 static K_CONDVAR_DEFINE(conn_mgr_mon_ready_gained);
 
-uint16_t *conn_mgr_if_state_internal(void)
-{
-	return iface_states;
-}
-
 /**
  * @brief Retrieves pointer to an iface by the index that corresponds to it in iface_states
  *
@@ -92,11 +91,17 @@ static struct net_if *conn_mgr_mon_get_if_by_index(int index)
  * @brief Gets the index in iface_states for the state corresponding to a provided iface.
  *
  * @param iface - iface to find the index of.
- * @return int - The index found.
+ * @return int - The index found, or -ENOENT if the iface is not tracked.
  */
-static int conn_mgr_get_index_for_if(struct net_if *iface)
+int conn_mgr_get_index_for_if(struct net_if *iface)
 {
-	return net_if_get_by_iface(iface) - 1;
+	int idx = net_if_get_by_iface(iface) - 1;
+
+	if (idx < 0 || idx >= CONN_MGR_IFACE_MAX) {
+		return -ENOENT;
+	}
+
+	return idx;
 }
 
 /**
@@ -124,6 +129,93 @@ static void conn_mgr_mon_set_ready(int idx, bool ready, bool ready_ipv4, bool re
 
 	if (ready_ipv6) {
 		iface_states[idx] |= CONN_MGR_IF_READY_IPV6;
+	}
+}
+
+void conn_mgr_mon_iface_changed(int idx, atomic_val_t changes)
+{
+	(void)atomic_or(&iface_changes[idx], changes);
+	k_sem_give(&conn_mgr_mon_updated);
+}
+
+/**
+ * @brief Apply a recorded address change of one family to the iface state.
+ *
+ * A gain only sets the flag and a loss only clears it, so that an event about one address does
+ * not change the flag because of the state of another one, such as a link-local address being
+ * added while the global address is in DAD again. With both recorded, the flag follows the
+ * current address state.
+ *
+ * @param state - The iface state to update.
+ * @param flag - The external state flag of the address family.
+ * @param gained - true if an address of the family was added or passed DAD or ACD.
+ * @param lost - true if an address of the family was removed or failed DAD or ACD.
+ * @param has_addr - true if the iface has a preferred global address of the family.
+ */
+static void conn_mgr_mon_apply_addr(uint16_t *state, uint16_t flag, bool gained, bool lost,
+				    bool has_addr)
+{
+	if (has_addr && gained) {
+		*state |= flag;
+	} else if (!has_addr && lost) {
+		*state &= ~flag;
+	} else {
+		/* The recorded change does not apply to the current address state */
+	}
+}
+
+/**
+ * @brief Apply the changes recorded by conn_mgr_mon_iface_changed to iface_states.
+ *
+ * Must be called without conn_mgr_mon_lock held. Reading the addresses takes the iface lock, and
+ * a thread holding an iface lock can take conn_mgr_mon_lock, for example an event callback that
+ * calls the conn_mgr API.
+ */
+static void conn_mgr_mon_iface_snapshot(void)
+{
+	for (int idx = 0; idx < ARRAY_SIZE(iface_states); idx++) {
+		/* Take the changes before reading, so that a later change is seen next time */
+		atomic_val_t changes = atomic_clear(&iface_changes[idx]);
+		struct net_if *iface;
+		bool is_up = false;
+		bool has_ipv6 = false;
+		bool has_ipv4 = false;
+
+		if (changes == 0) {
+			continue;
+		}
+
+		iface = conn_mgr_mon_get_if_by_index(idx);
+		if (iface == NULL) {
+			continue;
+		}
+
+		is_up = net_if_is_up(iface);
+#if defined(CONFIG_NET_IPV6)
+		has_ipv6 = net_if_ipv6_get_global_addr(NET_ADDR_PREFERRED, &iface) != NULL;
+#endif
+#if defined(CONFIG_NET_IPV4)
+		has_ipv4 = net_if_ipv4_get_global_addr(iface, NET_ADDR_PREFERRED) != NULL;
+#endif
+
+		k_mutex_lock(&conn_mgr_mon_lock, K_FOREVER);
+
+		if ((changes & CONN_MGR_MON_UP_CHANGED) != 0) {
+			if (is_up) {
+				iface_states[idx] |= CONN_MGR_IF_UP;
+			} else {
+				iface_states[idx] &= ~CONN_MGR_IF_UP;
+			}
+		}
+
+		conn_mgr_mon_apply_addr(&iface_states[idx], CONN_MGR_IF_IPV6_SET,
+					(changes & CONN_MGR_MON_IPV6_GAINED) != 0,
+					(changes & CONN_MGR_MON_IPV6_LOST) != 0, has_ipv6);
+		conn_mgr_mon_apply_addr(&iface_states[idx], CONN_MGR_IF_IPV4_SET,
+					(changes & CONN_MGR_MON_IPV4_GAINED) != 0,
+					(changes & CONN_MGR_MON_IPV4_LOST) != 0, has_ipv4);
+
+		k_mutex_unlock(&conn_mgr_mon_lock);
 	}
 }
 
@@ -256,6 +348,7 @@ static void conn_mgr_mon_handle_update(void)
 	bool dns_ready = false;
 	uint32_t prev_gain_seq;
 
+	conn_mgr_mon_iface_snapshot();
 	conn_mgr_mon_dns_snapshot();
 
 	k_mutex_lock(&conn_mgr_mon_lock, K_FOREVER);
@@ -553,6 +646,10 @@ void conn_mgr_ignore_iface(struct net_if *iface)
 {
 	int idx = conn_mgr_get_index_for_if(iface);
 
+	if (idx < 0) {
+		return;
+	}
+
 	k_mutex_lock(&conn_mgr_mon_lock, K_FOREVER);
 
 	if (!(iface_states[idx] & CONN_MGR_IF_IGNORED)) {
@@ -567,6 +664,10 @@ void conn_mgr_ignore_iface(struct net_if *iface)
 void conn_mgr_watch_iface(struct net_if *iface)
 {
 	int idx = conn_mgr_get_index_for_if(iface);
+
+	if (idx < 0) {
+		return;
+	}
 
 	k_mutex_lock(&conn_mgr_mon_lock, K_FOREVER);
 
@@ -584,6 +685,10 @@ bool conn_mgr_is_iface_ignored(struct net_if *iface)
 	int idx = conn_mgr_get_index_for_if(iface);
 
 	bool ret = false;
+
+	if (idx < 0) {
+		return false;
+	}
 
 	k_mutex_lock(&conn_mgr_mon_lock, K_FOREVER);
 
@@ -642,6 +747,13 @@ void conn_mgr_watch_l2(const struct net_l2 *l2)
 
 static int conn_mgr_mon_init(void)
 {
+	int if_count;
+
+	NET_IFACE_COUNT(&if_count);
+	if (if_count > CONN_MGR_IFACE_MAX) {
+		LOG_WRN("Ifaces %d to %d are not monitored", CONN_MGR_IFACE_MAX + 1, if_count);
+	}
+
 	k_thread_create(&conn_mgr_mon_thread, conn_mgr_mon_stack,
 			CONFIG_NET_CONNECTION_MANAGER_MONITOR_STACK_SIZE,
 			conn_mgr_mon_thread_fn,
@@ -656,7 +768,7 @@ uint16_t conn_mgr_if_state(struct net_if *iface)
 	int idx = conn_mgr_get_index_for_if(iface);
 	uint16_t state = CONN_MGR_IF_STATE_INVALID;
 
-	if (idx < CONN_MGR_IFACE_MAX) {
+	if (idx >= 0) {
 		k_mutex_lock(&conn_mgr_mon_lock, K_FOREVER);
 		state = iface_states[idx];
 		k_mutex_unlock(&conn_mgr_mon_lock);

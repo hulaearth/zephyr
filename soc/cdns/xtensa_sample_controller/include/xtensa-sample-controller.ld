@@ -15,6 +15,7 @@
 #include <zephyr/devicetree.h>
 #include <zephyr/linker/linker-defs.h>
 #include <zephyr/linker/linker-tool.h>
+#include <zephyr/linker/devicetree_regions.h>
 
 #define RAMABLE_REGION RAM :sram0_phdr
 #define ROMABLE_REGION srom1_seg :srom1_phdr
@@ -49,6 +50,8 @@ MEMORY
 #ifdef CONFIG_GEN_ISR_TABLES
   IDT_LIST : org = 0x3ffbe000, len = 0x2000
 #endif
+
+  LINKER_DT_REGIONS()
 }
 
 PHDRS
@@ -454,6 +457,9 @@ SECTIONS
     *(.rodata.*)
     *(.gnu.linkonce.r.*)
     *(.rodata1)
+#if defined(CONFIG_XTENSA_LIBC)
+    *(.clib.rodata)
+#endif
 
     . = ALIGN(4);
     #include <snippets-rodata.ld>
@@ -541,6 +547,9 @@ SECTIONS
     *(.gnu.linkonce.d.*)
     KEEP(*(.gnu.linkonce.d.*personality*))
     *(.data1)
+#if defined(CONFIG_XTENSA_LIBC)
+    *(.clib.data)
+#endif
     *(.sdata)
     *(.sdata.*)
     *(.gnu.linkonce.s.*)
@@ -590,6 +599,10 @@ SECTIONS
     *(.gnu.linkonce.b.*)
     *(COMMON)
     *(.sram.bss)
+#if defined(CONFIG_XTENSA_LIBC)
+    *(.clib.bss)
+    *(.clib.percpu.bss)
+#endif
 #ifdef CONFIG_CODE_DATA_RELOCATION
 #include <linker_sram_bss_relocate.ld>
 #endif
@@ -603,6 +616,10 @@ SECTIONS
   } >RAM :sram0_bss_phdr
   __stack = 0x64000000;
   _heap_sentry = 0x64000000;
+
+/* Sections generated from 'zephyr,memory-region' nodes */
+  LINKER_DT_SECTIONS()
+
   .comment  0 :  { *(.comment) }
   .debug  0 :  { *(.debug) }
   .line  0 :  { *(.line) }

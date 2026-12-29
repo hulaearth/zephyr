@@ -11,6 +11,10 @@
 /delete-node/ &quadspi;
 
 / {
+	chosen {
+		zephyr,crypto-hash = &hash;
+	};
+
 	clocks {
 		clk_hsi48: clk-hsi48 {
 			compatible = "fixed-clock";
@@ -201,6 +205,14 @@
 			interrupt-names = "TX", "RX0", "RX1", "SCE";
 			clocks = <&rcc STM32_CLOCK(APB1, 25)>;
 			status = "disabled";
+		};
+
+		power@40007000 {
+			wakeup-controller {
+				wkup@3 {
+					wkup-gpios = <&gpioe 6 STM32_PWR_WKUP_PIN_NOT_MUXED>;
+				};
+			};
 		};
 
 		dac1: dac@40007400 {
@@ -466,6 +478,11 @@
 				 <&rcc STM32_SRC_HSI48 CLK48_SEL(0)>;
 			phys = <&otgfs_phy>;
 			status = "disabled";
+
+			otgfs_phy: usb-phy {
+				compatible = "usb-nop-xceiv";
+				#phy-cells = <0>;
+			};
 		};
 
 		dcmi: dcmi@50050000 {
@@ -474,9 +491,7 @@
 			interrupts = <85 0>;
 			interrupt-names = "dcmi";
 			clocks = <&rcc STM32_CLOCK(AHB2, 14)>;
-			dmas = <&dma1 1 91 (STM32_DMA_PERIPH_TO_MEMORY | STM32_DMA_PERIPH_NO_INC |
-					    STM32_DMA_MEM_INC | STM32_DMA_PERIPH_32BITS |
-					    STM32_DMA_MEM_32BITS |
+			dmas = <&dma1 1 91 (STM32_DMA_PERIPH_32BITS | STM32_DMA_MEM_32BITS |
 					    STM32_DMA_PRIORITY_HIGH)>;
 			status = "disabled";
 		};
@@ -546,11 +561,6 @@
 			#size-cells = <0>;
 			status = "disabled";
 		};
-	};
-
-	otgfs_phy: otgfs_phy {
-		compatible = "usb-nop-xceiv";
-		#phy-cells = <0>;
 	};
 
 	smbus2: smbus2 {

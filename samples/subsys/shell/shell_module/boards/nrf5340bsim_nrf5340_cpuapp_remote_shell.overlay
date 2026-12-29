@@ -4,8 +4,6 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-#include "nrf5340dk_nrf5340_cpuapp_remote_shell.overlay"
-
 / {
 	chosen {
 		zephyr,console = &uart0;
@@ -16,6 +14,7 @@
 &uart0 {
 	compatible = "zephyr,native-pty-uart";
 	status = "okay";
+	/delete-property/ current-speed-is-enum;
 	/delete-property/ pinctrl-0;
 	/delete-property/ pinctrl-1;
 	/delete-property/ pinctrl-names;

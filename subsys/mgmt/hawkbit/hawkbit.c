@@ -447,6 +447,19 @@ int hawkbit_event_remove_callback(struct hawkbit_event_callback *cb)
 }
 #endif /* CONFIG_HAWKBIT_EVENT_CALLBACKS */
 
+static void cleanup_connection(int *hb_sock)
+{
+	if (*hb_sock < 0) {
+		return;
+	}
+
+	if (zsock_close(*hb_sock) < 0) {
+		LOG_ERR("Failed to close the socket");
+	}
+
+	*hb_sock = -1;
+}
+
 static bool start_http_client(int *hb_sock)
 {
 	int ret = -1;
@@ -456,12 +469,15 @@ static bool start_http_client(int *hb_sock)
 	int protocol = IS_ENABLED(CONFIG_HAWKBIT_USE_TLS) ? NET_IPPROTO_TLS_1_2 : NET_IPPROTO_TCP;
 
 	if (IS_ENABLED(CONFIG_NET_IPV6)) {
-		hints.ai_family = NET_AF_INET6;
+		hints.ai_family = NET_AF_UNSPEC;
 		hints.ai_socktype = NET_SOCK_STREAM;
 	} else if (IS_ENABLED(CONFIG_NET_IPV4)) {
 		hints.ai_family = NET_AF_INET;
 		hints.ai_socktype = NET_SOCK_STREAM;
 	}
+
+	/* The HTTP state's exit action closes this on every path, even a failure here */
+	*hb_sock = -1;
 
 	while (resolve_attempts--) {
 		ret = zsock_getaddrinfo(HAWKBIT_SERVER_ADDR, HAWKBIT_PORT, &hints, &addr);
@@ -509,17 +525,10 @@ static bool start_http_client(int *hb_sock)
 	return true;
 
 err_sock:
-	zsock_close(*hb_sock);
+	cleanup_connection(hb_sock);
 err:
 	zsock_freeaddrinfo(addr);
 	return false;
-}
-
-static void cleanup_connection(int *hb_sock)
-{
-	if (zsock_close(*hb_sock) < 0) {
-		LOG_ERR("Failed to close the socket");
-	}
 }
 
 static int hawkbit_time2sec(const char *s)
@@ -726,10 +735,9 @@ static int hawkbit_parse_deployment(struct hawkbit_context *hb_context, struct h
 
 	hb_context->dl.file_size = artifact->size;
 
-	if (hb_context->dl.file_size > SLOT1_SIZE) {
-		LOG_ERR("Artifact file size too big (got %d, max is %d)", hb_context->dl.file_size,
-			SLOT1_SIZE);
-		return -ENOSPC;
+	if (!IN_RANGE(hb_context->dl.file_size, 1, SLOT1_SIZE)) {
+		LOG_ERR("Invalid artifact file size (got %d)", hb_context->dl.file_size);
+		return -EINVAL;
 	}
 
 	/*
@@ -1007,6 +1015,12 @@ static void response_download_cb(struct http_response *rsp, enum http_final_call
 	}
 
 	if (!rsp->body_found) {
+		return;
+	}
+
+	if (hb_context->dl.file_size <= 0) {
+		LOG_ERR("Invalid artifact file size (got %d)", hb_context->dl.file_size);
+		hb_context->code_status = HAWKBIT_DOWNLOAD_ERROR;
 		return;
 	}
 

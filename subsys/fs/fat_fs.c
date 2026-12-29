@@ -14,6 +14,10 @@
 #include <zephyr/fs/fs.h>
 #include <zephyr/fs/fs_sys.h>
 #include <zephyr/sys/__assert.h>
+#if defined(CONFIG_FILE_SYSTEM_GETATTR)
+#include <time.h>
+#include <zephyr/sys/timeutil.h>
+#endif
 #include <ff.h>
 #include <diskio.h>
 #include <zfs_diskio.h> /* Zephyr specific FatFS API */
@@ -32,6 +36,12 @@ LOG_MODULE_DECLARE(fs, CONFIG_FS_LOG_LEVEL);
 #endif
 
 #define FATFS_MAX_FILE_NAME 12 /* Uses 8.3 SFN */
+
+#if FF_MAX_SS != FF_MIN_SS
+#define FAT_SECTOR_SIZE(fp) ((fp)->obj.fs->ssize)
+#else
+#define FAT_SECTOR_SIZE(fp) FF_MAX_SS
+#endif
 
 /* Memory pool for FatFs directory objects */
 K_MEM_SLAB_DEFINE_TYPE(fatfs_dirp_pool, DIR,
@@ -286,41 +296,49 @@ static int fatfs_truncate(struct fs_file_t *zfp, off_t length)
 #if !defined(CONFIG_FS_FATFS_READ_ONLY)
 	off_t cur_length = f_size((FIL *)zfp->filep);
 
-	/* f_lseek expands file if new position is larger than file size */
-	res = f_lseek(zfp->filep, length);
-	if (res != FR_OK) {
-		return translate_error(res);
-	}
-
 	if (length < cur_length) {
-		res = f_truncate(zfp->filep);
+		res = f_lseek(zfp->filep, length);
+		if (res == FR_OK) {
+			res = f_truncate(zfp->filep);
+		}
 	} else {
-		/*
-		 * Get actual length after expansion. This could be
-		 * less if there was not enough space in the volume
-		 * to expand to the requested length
-		 */
-		length = f_tell((FIL *)zfp->filep);
-
 		res = f_lseek(zfp->filep, cur_length);
 		if (res != FR_OK) {
 			return translate_error(res);
 		}
 
-		/*
-		 * The FS module does caching and optimization of
-		 * writes. Here we write 1 byte at a time to avoid
-		 * using additional code and memory for doing any
-		 * optimization.
-		 */
+		/* Grow the file by writing zeros in sector-aligned chunks where possible */
 		unsigned int bw;
-		uint8_t c = 0U;
+		FIL *fp = (FIL *)zfp->filep;
+		UINT ss = FAT_SECTOR_SIZE(fp);
+		static const uint8_t zeros[CONFIG_FS_FATFS_TRUNCATE_FILL_SIZE] = {0};
+		/* Chunk size rounded down to whole sectors */
+		UINT fill = ROUND_DOWN(sizeof(zeros), ss);
+		/* Bytes up to the next sector boundary */
+		UINT head = 0U;
 
-		for (int i = cur_length; i < length; i++) {
-			res = f_write(zfp->filep, &c, 1, &bw);
-			if (res != FR_OK) {
+		if (fill == 0U) {
+			/* Chunk smaller than a sector: no alignment */
+			fill = sizeof(zeros);
+		} else {
+			head = ROUND_UP(cur_length, ss) - cur_length;
+		}
+
+		off_t remaining = length - cur_length;
+		UINT chunk = (head > 0U) ? head : fill;
+
+		while (remaining > 0) {
+			UINT n = MIN((off_t)chunk, remaining);
+
+			res = f_write(fp, zeros, n, &bw);
+			if (res != FR_OK || bw < n) {
+				/* Error, or disk full (short write) */
 				break;
 			}
+
+			remaining -= n;
+			head = 0U;
+			chunk = fill;
 		}
 	}
 
@@ -455,6 +473,50 @@ static int fatfs_statvfs(struct fs_mount_t *mountp,
 	return res;
 }
 
+#if defined(CONFIG_FILE_SYSTEM_GETATTR)
+static int64_t fat_to_mtime(WORD fdate, WORD ftime)
+{
+	/* An entry without a timestamp has a zero date */
+	if (fdate == 0U) {
+		return 0;
+	}
+
+	struct tm tm = {
+		.tm_year = (fdate >> 9) + 80,
+		.tm_mon = ((fdate >> 5) & 0xF) - 1,
+		.tm_mday = fdate & 0x1F,
+		.tm_hour = ftime >> 11,
+		.tm_min = (ftime >> 5) & 0x3F,
+		.tm_sec = (ftime & 0x1F) * 2,
+	};
+
+	return timeutil_timegm64(&tm);
+}
+
+static int fatfs_getattr(struct fs_mount_t *mountp, const char *path, struct fs_attr *attr)
+{
+	FRESULT res;
+	FILINFO fno;
+
+	attr->mask = FS_ATTR_MTIME;
+
+	/* The FAT root directory has no timestamp */
+	if (strlen(path) - mountp->mountp_len <= 1U) {
+		attr->mtime = 0;
+		return 0;
+	}
+
+	res = f_stat(translate_path(path), &fno);
+	if (res != FR_OK) {
+		return translate_error(res);
+	}
+
+	attr->mtime = fat_to_mtime(fno.fdate, fno.ftime);
+
+	return 0;
+}
+#endif /* CONFIG_FILE_SYSTEM_GETATTR */
+
 static int fatfs_mount(struct fs_mount_t *mountp)
 {
 	FRESULT res;
@@ -563,6 +625,9 @@ static const struct fs_file_system_t fatfs_fs = {
 	.mkdir = fatfs_mkdir,
 	.stat = fatfs_stat,
 	.statvfs = fatfs_statvfs,
+#if defined(CONFIG_FILE_SYSTEM_GETATTR)
+	.getattr = fatfs_getattr,
+#endif
 #if defined(CONFIG_FILE_SYSTEM_MKFS) && defined(CONFIG_FS_FATFS_MKFS)
 	.mkfs = fatfs_mkfs,
 #endif
@@ -574,8 +639,6 @@ static const struct fs_file_system_t fatfs_fs = {
 	BUILD_ASSERT(DT_INST_PROP(inst, disk_access), "FATFS needs disk-access");                  \
 	BUILD_ASSERT(!DT_INST_PROP(inst, read_only),                                               \
 		     "READ_ONLY not supported for individual instances see FS_FATFS_READ_ONLY");   \
-	BUILD_ASSERT(!DT_INST_PROP(inst, no_format),                                               \
-		     "NO_FORMAT not supported for individual instanzes FS_FATFS_MKFS");            \
 	static FATFS fs_data_##inst;                                                               \
 	struct fs_mount_t FS_FSTAB_ENTRY(DT_DRV_INST(inst)) = {                                    \
 		.type = FS_FATFS,                                                                  \

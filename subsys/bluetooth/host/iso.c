@@ -118,7 +118,10 @@ static void bt_iso_sent_cb(struct bt_conn *iso, void *user_data, int err)
 	struct bt_iso_chan *chan = iso->iso.chan;
 	struct bt_iso_chan_ops *ops;
 
-	__ASSERT(chan != NULL, "NULL chan for iso %p", iso);
+	if (chan == NULL) {
+		/* The channel has been detached */
+		return;
+	}
 
 	ops = chan->ops;
 
@@ -248,7 +251,7 @@ static int hci_le_setup_iso_data_path(const struct bt_conn *iso, uint8_t dir,
 	if (path->cc_len) {
 		memcpy(cc, path->cc, path->cc_len);
 	}
-	err = bt_hci_cmd_send_sync(BT_HCI_OP_LE_SETUP_ISO_PATH, buf, &rsp);
+	err = bt_hci_cmd_send_sync(BT_HCI_OP_LE_SETUP_ISO_PATH, net_buf_take_plain(&buf), &rsp);
 	if (err) {
 		return err;
 	}
@@ -273,6 +276,17 @@ static void bt_iso_chan_add(struct bt_conn *iso, struct bt_iso_chan *chan)
 #endif /* CONFIG_BT_ISO_TX */
 
 	LOG_DBG("iso %p chan %p", iso, chan);
+}
+
+static void bt_iso_chan_del(struct bt_iso_chan *chan)
+{
+	struct bt_conn *iso = bt_conn_take(&chan->iso);
+
+	if (iso != NULL) {
+		/* The object can outlive the channel when others hold a reference */
+		iso->iso.chan = NULL;
+		bt_conn_unref(iso);
+	}
 }
 
 static int validate_iso_setup_data_path_parms(const struct bt_iso_chan *chan, uint8_t dir,
@@ -393,7 +407,7 @@ static int hci_le_remove_iso_data_path(struct bt_conn *iso, uint8_t dir)
 	 */
 	cp->path_dir = BIT(dir);
 
-	err = bt_hci_cmd_send_sync(BT_HCI_OP_LE_REMOVE_ISO_PATH, buf, &rsp);
+	err = bt_hci_cmd_send_sync(BT_HCI_OP_LE_REMOVE_ISO_PATH, net_buf_take_plain(&buf), &rsp);
 	if (err) {
 		return err;
 	}
@@ -501,6 +515,8 @@ static void bt_iso_chan_disconnected(struct bt_iso_chan *chan, uint8_t reason)
 
 #if defined(CONFIG_BT_ISO_TX)
 	struct net_buf *buf;
+	k_spinlock_key_t key;
+	bool tx_completed;
 
 	/* What is still queued has not been sent in full */
 	while ((buf = k_fifo_get(&chan->iso->iso.txq, K_NO_WAIT))) {
@@ -510,6 +526,19 @@ static void bt_iso_chan_disconnected(struct bt_iso_chan *chan, uint8_t reason)
 		if (chan->ops->send_failed != NULL) {
 			chan->ops->send_failed(chan, -ESHUTDOWN);
 		}
+	}
+
+	/* Report the SDUs the controller has acknowledged, and let a report in progress
+	 * finish. After a Disconnection Complete that has been done already, but a BIS gets
+	 * none, and neither does a CIS that bt_iso_reset() takes down. None can be added
+	 * once the state is set above.
+	 */
+	key = k_spin_lock(&chan->iso->tx_lock);
+	tx_completed = !sys_slist_is_empty(&chan->iso->tx_complete);
+	k_spin_unlock(&chan->iso->tx_lock, key);
+
+	if (tx_completed || k_work_busy_get(&chan->iso->tx_complete_work) != 0) {
+		bt_conn_tx_notify(chan->iso, true);
 	}
 #endif /* CONFIG_BT_ISO_TX */
 
@@ -531,7 +560,7 @@ static void bt_iso_chan_disconnected(struct bt_iso_chan *chan, uint8_t reason)
 		bt_iso_cleanup_acl(chan->iso);
 
 		if (conn_type == BT_ISO_CHAN_TYPE_PERIPHERAL) {
-			bt_conn_drop(&chan->iso);
+			bt_iso_chan_del(chan);
 #if defined(CONFIG_BT_ISO_CENTRAL)
 		} else {
 			bool is_chan_connected;
@@ -555,15 +584,6 @@ static void bt_iso_chan_disconnected(struct bt_iso_chan *chan, uint8_t reason)
 			}
 #endif /* CONFIG_BT_ISO_CENTRAL */
 		}
-	} else if (IS_ENABLED(CONFIG_BT_ISO_BROADCASTER) &&
-		   conn_type == BT_ISO_CHAN_TYPE_BROADCASTER) {
-		/* BIS do not get a HCI Disconnected event and will not handle cleanup of pending TX
-		 * complete in the same way as ACL and CIS do. Call bt_conn_tx_notify directly here
-		 * to flush the chan->iso->tx_complete for each disconnected BIS
-		 */
-		bt_conn_tx_notify(chan->iso, true);
-	} else {
-		/* No special handling for BT_ISO_CHAN_TYPE_SYNC_RECEIVER */
 	}
 }
 
@@ -580,7 +600,7 @@ void bt_iso_disconnected(struct bt_conn *iso)
 
 	chan = iso_chan(iso);
 	if (chan == NULL) {
-		LOG_ERR("Could not lookup chan from disconnected ISO");
+		LOG_DBG("No chan for disconnected ISO %p", iso);
 		return;
 	}
 
@@ -863,8 +883,10 @@ void bt_iso_recv(struct bt_conn *iso, struct net_buf *buf, uint8_t flags)
 static bool iso_has_data(struct bt_conn *conn)
 {
 #if defined(CONFIG_BT_ISO_TX)
-	return ((conn->iso.chan->state == BT_ISO_STATE_CONNECTED) &&
-		!k_fifo_is_empty(&conn->iso.txq));
+	const struct bt_iso_chan *chan = conn->iso.chan;
+
+	return chan != NULL && chan->state == BT_ISO_STATE_CONNECTED &&
+	       !k_fifo_is_empty(&conn->iso.txq);
 #else  /* !CONFIG_BT_ISO_TX */
 	return false;
 #endif /* CONFIG_BT_ISO_TX */
@@ -890,7 +912,9 @@ static struct net_buf *iso_data_pull(struct bt_conn *conn, size_t amount, size_t
 
 	__ASSERT_NO_MSG(conn->state == BT_CONN_CONNECTED);
 
-	if (conn->iso.chan->state != BT_ISO_STATE_CONNECTED) {
+	const struct bt_iso_chan *chan = conn->iso.chan;
+
+	if (chan == NULL || chan->state != BT_ISO_STATE_CONNECTED) {
 		LOG_DBG("channel has been disconnected");
 
 		/* Service other connections */
@@ -1068,7 +1092,7 @@ int bt_iso_chan_send_ts(struct bt_iso_chan *chan, struct net_buf *buf, uint16_t 
 
 #if defined(CONFIG_BT_ISO_CENTRAL) || defined(CONFIG_BT_ISO_BROADCASTER)
 static bool valid_chan_io_qos(const struct bt_iso_chan_io_qos *io_qos, bool is_tx,
-			      bool is_broadcast, bool advanced)
+			      bool is_broadcast, bool is_test_params)
 {
 	if (!IN_RANGE(io_qos->phy, BT_GAP_LE_PHY_1M, BT_GAP_LE_PHY_CODED)) {
 		LOG_DBG("Invalid PHY %u", io_qos->phy);
@@ -1084,7 +1108,7 @@ static bool valid_chan_io_qos(const struct bt_iso_chan_io_qos *io_qos, bool is_t
 	}
 
 #if defined(CONFIG_BT_ISO_TEST_PARAMS)
-	if (advanced) {
+	if (is_test_params) {
 		if (IS_ENABLED(CONFIG_BT_ISO_BROADCASTER) && is_broadcast) {
 			if (!IN_RANGE(io_qos->max_pdu, BT_ISO_BROADCAST_PDU_MIN, BT_ISO_PDU_MAX)) {
 				LOG_DBG("Invalid broadcast PDU %u", io_qos->max_pdu);
@@ -1106,7 +1130,7 @@ static bool valid_chan_io_qos(const struct bt_iso_chan_io_qos *io_qos, bool is_t
 		}
 	}
 #else
-	ARG_UNUSED(advanced);
+	ARG_UNUSED(is_test_params);
 #endif /* CONFIG_BT_ISO_TEST_PARAMS */
 
 	return true;
@@ -1148,7 +1172,7 @@ int bt_iso_chan_get_tx_sync(const struct bt_iso_chan *chan, struct bt_iso_tx_inf
 	cp = net_buf_add(buf, sizeof(*cp));
 	cp->handle = sys_cpu_to_le16(chan->iso->handle);
 
-	err = bt_hci_cmd_send_sync(BT_HCI_OP_LE_READ_ISO_TX_SYNC, buf, &rsp);
+	err = bt_hci_cmd_send_sync(BT_HCI_OP_LE_READ_ISO_TX_SYNC, net_buf_take_plain(&buf), &rsp);
 	if (err) {
 		return err;
 	}
@@ -1624,7 +1648,7 @@ static int hci_le_reject_cis(uint16_t handle, uint8_t reason)
 	cp->handle = sys_cpu_to_le16(handle);
 	cp->reason = reason;
 
-	err = bt_hci_cmd_send_sync(BT_HCI_OP_LE_REJECT_CIS, buf, NULL);
+	err = bt_hci_cmd_send_sync(BT_HCI_OP_LE_REJECT_CIS, net_buf_take_plain(&buf), NULL);
 	if (err) {
 		return err;
 	}
@@ -1646,7 +1670,7 @@ static int hci_le_accept_cis(uint16_t handle)
 	cp = net_buf_add(buf, sizeof(*cp));
 	cp->handle = sys_cpu_to_le16(handle);
 
-	err = bt_hci_cmd_send_sync(BT_HCI_OP_LE_ACCEPT_CIS, buf, NULL);
+	err = bt_hci_cmd_send_sync(BT_HCI_OP_LE_ACCEPT_CIS, net_buf_take_plain(&buf), NULL);
 	if (err) {
 		return err;
 	}
@@ -1719,8 +1743,8 @@ void hci_le_cis_req(struct net_buf *buf)
 
 	err = hci_le_accept_cis(cis_handle);
 	if (err) {
-		bt_iso_cleanup_acl(iso);
-		bt_conn_unref(iso);
+		iso->err = BT_HCI_ERR_UNSPECIFIED;
+		bt_iso_disconnected(iso);
 		hci_le_reject_cis(cis_handle, BT_HCI_ERR_INSUFFICIENT_RESOURCES);
 		return;
 	}
@@ -1736,16 +1760,18 @@ static struct bt_conn *bt_conn_add_iso(struct bt_conn *acl)
 	}
 
 	iso->iso.acl = bt_conn_ref(acl);
+	bt_addr_le_copy(&iso->iso.dst, &acl->le.dst);
+	iso->id = acl->id;
 
 	return iso;
 }
 #endif /* CONFIG_BT_ISO_PERIPHERAL */
 
 #if defined(CONFIG_BT_ISO_CENTRAL)
-static bool valid_chan_qos(const struct bt_iso_chan_qos *qos, bool advanced)
+static bool valid_chan_qos(const struct bt_iso_chan_qos *qos, bool is_test_params)
 {
 #if defined(CONFIG_BT_ISO_TEST_PARAMS)
-	if (advanced && !IN_RANGE(qos->num_subevents, BT_ISO_NSE_MIN, BT_ISO_NSE_MAX)) {
+	if (is_test_params && !IN_RANGE(qos->num_subevents, BT_ISO_NSE_MIN, BT_ISO_NSE_MAX)) {
 		LOG_DBG("Invalid NSE: %u", qos->num_subevents);
 
 		return false;
@@ -1756,12 +1782,12 @@ static bool valid_chan_qos(const struct bt_iso_chan_qos *qos, bool advanced)
 		return false;
 	}
 
-	if (qos->rx != NULL && !valid_chan_io_qos(qos->rx, false, false, advanced)) {
+	if (qos->rx != NULL && !valid_chan_io_qos(qos->rx, false, false, is_test_params)) {
 		LOG_DBG("Invalid rx qos");
 		return false;
 	}
 
-	if (qos->tx != NULL && !valid_chan_io_qos(qos->tx, true, false, advanced)) {
+	if (qos->tx != NULL && !valid_chan_io_qos(qos->tx, true, false, is_test_params)) {
 		LOG_DBG("Invalid tx qos");
 		return false;
 	}
@@ -1785,7 +1811,7 @@ static int hci_le_remove_cig(uint8_t cig_id)
 
 	req->cig_id = cig_id;
 
-	return bt_hci_cmd_send_sync(BT_HCI_OP_LE_REMOVE_CIG, buf, NULL);
+	return bt_hci_cmd_send_sync(BT_HCI_OP_LE_REMOVE_CIG, net_buf_take_plain(&buf), NULL);
 }
 
 static struct net_buf *hci_le_set_cig_params(const struct bt_iso_cig *cig,
@@ -1867,7 +1893,7 @@ static struct net_buf *hci_le_set_cig_params(const struct bt_iso_cig *cig,
 			cis_param->p_phy, cis_param->p_sdu, cis_param->p_rtn);
 	}
 
-	err = bt_hci_cmd_send_sync(BT_HCI_OP_LE_SET_CIG_PARAMS, buf, &rsp);
+	err = bt_hci_cmd_send_sync(BT_HCI_OP_LE_SET_CIG_PARAMS, net_buf_take_plain(&buf), &rsp);
 	if (err) {
 		return NULL;
 	}
@@ -1961,7 +1987,8 @@ static struct net_buf *hci_le_set_cig_test_params(const struct bt_iso_cig *cig,
 			cis_param->c_bn, cis_param->p_bn);
 	}
 
-	err = bt_hci_cmd_send_sync(BT_HCI_OP_LE_SET_CIG_PARAMS_TEST, buf, &rsp);
+	err = bt_hci_cmd_send_sync(BT_HCI_OP_LE_SET_CIG_PARAMS_TEST, net_buf_take_plain(&buf),
+				   &rsp);
 	if (err) {
 		return NULL;
 	}
@@ -1969,7 +1996,7 @@ static struct net_buf *hci_le_set_cig_test_params(const struct bt_iso_cig *cig,
 	return rsp;
 }
 
-static bool is_advanced_cig_param(const struct bt_iso_cig_param *param)
+static bool is_test_cig_param(const struct bt_iso_cig_param *param)
 {
 	if (param->c_to_p_ft != 0U || param->p_to_c_ft != 0U || param->iso_interval != 0U) {
 		return true;
@@ -2073,7 +2100,7 @@ static void cleanup_cig(struct bt_iso_cig *cig)
 	struct bt_iso_chan *cis, *tmp;
 
 	SYS_SLIST_FOR_EACH_CONTAINER_SAFE(&cig->cis_channels, cis, tmp, node) {
-		bt_conn_drop(&cis->iso);
+		bt_iso_chan_del(cis);
 
 		sys_slist_remove(&cig->cis_channels, NULL, &cis->node);
 	}
@@ -2081,7 +2108,7 @@ static void cleanup_cig(struct bt_iso_cig *cig)
 	memset(cig, 0, sizeof(*cig));
 }
 
-static bool valid_cig_param(const struct bt_iso_cig_param *param, bool advanced,
+static bool valid_cig_param(const struct bt_iso_cig_param *param, bool is_test_params,
 			    const struct bt_iso_cig *cig)
 {
 	bool is_c_to_p = false;
@@ -2109,7 +2136,7 @@ static bool valid_cig_param(const struct bt_iso_cig_param *param, bool advanced,
 			return false;
 		}
 
-		if (!valid_chan_qos(cis->qos, advanced)) {
+		if (!valid_chan_qos(cis->qos, is_test_params)) {
 			LOG_DBG("cis_channels[%u]: Invalid QOS", i);
 			return false;
 		}
@@ -2146,6 +2173,11 @@ static bool valid_cig_param(const struct bt_iso_cig_param *param, bool advanced,
 		return false;
 	}
 
+	if (!IN_RANGE(param->sca, BT_GAP_SCA_UNKNOWN, BT_GAP_SCA_0_20)) {
+		LOG_DBG("Invalid SCA parameter: %d", param->sca);
+		return false;
+	}
+
 	if (param->num_cis > BT_ISO_MAX_GROUP_ISO_COUNT ||
 	    param->num_cis > CONFIG_BT_ISO_MAX_CHAN) {
 		LOG_DBG("num_cis (%u) shall be lower than: %u", param->num_cis,
@@ -2165,7 +2197,7 @@ static bool valid_cig_param(const struct bt_iso_cig_param *param, bool advanced,
 		return false;
 	}
 
-	if (!advanced) {
+	if (!is_test_params) {
 		if (is_c_to_p &&
 		    !IN_RANGE(param->c_to_p_latency, BT_ISO_LATENCY_MIN, BT_ISO_LATENCY_MAX)) {
 			LOG_DBG("Invalid C to P latency: %u", param->c_to_p_latency);
@@ -2180,7 +2212,7 @@ static bool valid_cig_param(const struct bt_iso_cig_param *param, bool advanced,
 	}
 
 #if defined(CONFIG_BT_ISO_TEST_PARAMS)
-	if (advanced) {
+	if (is_test_params) {
 		if (!IN_RANGE(param->c_to_p_ft, BT_ISO_FT_MIN, BT_ISO_FT_MAX)) {
 			LOG_DBG("Invalid Central to Peripheral FT %u", param->c_to_p_ft);
 
@@ -2212,7 +2244,7 @@ int bt_iso_cig_create(const struct bt_iso_cig_param *param, struct bt_iso_cig **
 	struct bt_iso_cig *cig;
 	struct bt_hci_rp_le_set_cig_params *cig_rsp;
 	struct bt_iso_chan *cis;
-	bool advanced = false;
+	bool is_test_params = false;
 	int i;
 
 	if (param == NULL) {
@@ -2244,10 +2276,10 @@ int bt_iso_cig_create(const struct bt_iso_cig_param *param, struct bt_iso_cig **
 	}
 
 #if defined(CONFIG_BT_ISO_TEST_PARAMS)
-	advanced = is_advanced_cig_param(param);
+	is_test_params = is_test_cig_param(param);
 #endif /* CONFIG_BT_ISO_TEST_PARAMS */
 
-	if (!valid_cig_param(param, advanced, NULL)) {
+	if (!valid_cig_param(param, is_test_params, NULL)) {
 		LOG_DBG("Invalid CIG params");
 		return -EINVAL;
 	}
@@ -2265,7 +2297,7 @@ int bt_iso_cig_create(const struct bt_iso_cig_param *param, struct bt_iso_cig **
 		return err;
 	}
 
-	if (!advanced) {
+	if (!is_test_params) {
 		rsp = hci_le_set_cig_params(cig, param);
 #if defined(CONFIG_BT_ISO_TEST_PARAMS)
 	} else {
@@ -2315,7 +2347,7 @@ static void restore_cig(struct bt_iso_cig *cig, uint8_t existing_num_cis)
 		 * bt_iso_cig_reconfigure was called
 		 */
 		if (cis->iso != NULL && cis->iso->iso.info.unicast.cis_id >= existing_num_cis) {
-			bt_conn_drop(&cis->iso);
+			bt_iso_chan_del(cis);
 
 			sys_slist_remove(&cig->cis_channels, NULL, &cis->node);
 			cig->num_cis--;
@@ -2327,7 +2359,7 @@ int bt_iso_cig_reconfigure(struct bt_iso_cig *cig, const struct bt_iso_cig_param
 {
 	struct bt_hci_rp_le_set_cig_params *cig_rsp;
 	uint8_t existing_num_cis;
-	bool advanced = false;
+	bool is_test_params = false;
 	struct net_buf *rsp = NULL;
 	int err;
 
@@ -2347,10 +2379,10 @@ int bt_iso_cig_reconfigure(struct bt_iso_cig *cig, const struct bt_iso_cig_param
 	}
 
 #if defined(CONFIG_BT_ISO_TEST_PARAMS)
-	advanced = is_advanced_cig_param(param);
+	is_test_params = is_test_cig_param(param);
 #endif /* CONFIG_BT_ISO_TEST_PARAMS */
 
-	if (!valid_cig_param(param, advanced, cig)) {
+	if (!valid_cig_param(param, is_test_params, cig)) {
 		LOG_DBG("Invalid CIG params");
 		return -EINVAL;
 	}
@@ -2365,7 +2397,7 @@ int bt_iso_cig_reconfigure(struct bt_iso_cig *cig, const struct bt_iso_cig_param
 		return err;
 	}
 
-	if (!advanced) {
+	if (!is_test_params) {
 		rsp = hci_le_set_cig_params(cig, param);
 #if defined(CONFIG_BT_ISO_TEST_PARAMS)
 	} else {
@@ -2464,7 +2496,7 @@ static int hci_le_create_cis(const struct bt_iso_connect_param *param, size_t co
 		req->num_cis++;
 	}
 
-	return bt_hci_cmd_send_sync(BT_HCI_OP_LE_CREATE_CIS, buf, NULL);
+	return bt_hci_cmd_send_sync(BT_HCI_OP_LE_CREATE_CIS, net_buf_take_plain(&buf), NULL);
 }
 
 static bool iso_chans_connecting(void)
@@ -2479,7 +2511,7 @@ static bool iso_chans_connecting(void)
 		}
 
 		iso_chan = iso_chan(iso);
-		if (iso_chan->state == BT_ISO_STATE_CONNECTING) {
+		if (iso_chan != NULL && iso_chan->state == BT_ISO_STATE_CONNECTING) {
 			return true;
 		}
 	}
@@ -2553,6 +2585,8 @@ int bt_iso_chan_connect(const struct bt_iso_connect_param *param, size_t count)
 		struct bt_iso_cig *cig;
 
 		iso_chan->iso->iso.acl = bt_conn_ref(param[i].acl);
+		bt_addr_le_copy(&iso_chan->iso->iso.dst, &param[i].acl->le.dst);
+		iso_chan->iso->id = param[i].acl->id;
 		bt_conn_set_state(iso_chan->iso, BT_CONN_INITIATING);
 		bt_iso_chan_set_state(iso_chan, BT_ISO_STATE_CONNECTING);
 
@@ -2611,7 +2645,7 @@ static void cleanup_big(struct bt_iso_big *big)
 	struct bt_iso_chan *bis, *tmp;
 
 	SYS_SLIST_FOR_EACH_CONTAINER_SAFE(&big->bis_channels, bis, tmp, node) {
-		bt_conn_drop(&bis->iso);
+		bt_iso_chan_del(bis);
 
 		sys_slist_remove(&big->bis_channels, NULL, &bis->node);
 	}
@@ -2748,7 +2782,7 @@ static int hci_le_create_big(struct bt_le_ext_adv *padv, struct bt_iso_big *big,
 		qos->rtn, qos->phy, param->packing, param->framing, param->encryption);
 
 	bt_hci_cmd_state_set_init(buf, &state, big->flags, BT_BIG_PENDING, true);
-	err = bt_hci_cmd_send_sync(BT_HCI_OP_LE_CREATE_BIG, buf, NULL);
+	err = bt_hci_cmd_send_sync(BT_HCI_OP_LE_CREATE_BIG, net_buf_take_plain(&buf), NULL);
 
 	if (err) {
 		return err;
@@ -2814,7 +2848,7 @@ static int hci_le_create_big_test(const struct bt_le_ext_adv *padv, struct bt_is
 		req->framing, req->bn, req->irc, req->pto, req->encryption);
 
 	bt_hci_cmd_state_set_init(buf, &state, big->flags, BT_BIG_PENDING, true);
-	err = bt_hci_cmd_send_sync(BT_HCI_OP_LE_CREATE_BIG_TEST, buf, NULL);
+	err = bt_hci_cmd_send_sync(BT_HCI_OP_LE_CREATE_BIG_TEST, net_buf_take_plain(&buf), NULL);
 	if (err) {
 		return err;
 	}
@@ -2826,7 +2860,7 @@ static int hci_le_create_big_test(const struct bt_le_ext_adv *padv, struct bt_is
 	return err;
 }
 
-static bool is_advanced_big_param(const struct bt_iso_big_create_param *param)
+static bool is_test_big_param(const struct bt_iso_big_create_param *param)
 {
 	if (param->irc != 0U || param->iso_interval != 0U) {
 		return true;
@@ -2852,7 +2886,7 @@ static bool is_advanced_big_param(const struct bt_iso_big_create_param *param)
 }
 #endif /* CONFIG_BT_ISO_TEST_PARAMS */
 
-static bool valid_big_param(const struct bt_iso_big_create_param *param, bool advanced)
+static bool valid_big_param(const struct bt_iso_big_create_param *param, bool is_test_params)
 {
 	if (!param->bis_channels) {
 		LOG_DBG("NULL BIS channels");
@@ -2888,7 +2922,7 @@ static bool valid_big_param(const struct bt_iso_big_create_param *param, bool ad
 		}
 
 		if (bis->qos->tx == NULL ||
-		    !valid_chan_io_qos(bis->qos->tx, true, true, advanced)) {
+		    !valid_chan_io_qos(bis->qos->tx, true, true, is_test_params)) {
 			LOG_DBG("bis_channels[%u]: Invalid QOS", i);
 
 			return false;
@@ -2922,14 +2956,14 @@ static bool valid_big_param(const struct bt_iso_big_create_param *param, bool ad
 		return false;
 	}
 
-	if (!advanced && !IN_RANGE(param->latency, BT_ISO_LATENCY_MIN, BT_ISO_LATENCY_MAX)) {
+	if (!is_test_params && !IN_RANGE(param->latency, BT_ISO_LATENCY_MIN, BT_ISO_LATENCY_MAX)) {
 		LOG_DBG("Invalid latency: %u", param->latency);
 
 		return false;
 	}
 
 #if defined(CONFIG_BT_ISO_TEST_PARAMS)
-	if (advanced) {
+	if (is_test_params) {
 		if (!IN_RANGE(param->irc, BT_ISO_IRC_MIN, BT_ISO_IRC_MAX)) {
 			LOG_DBG("Invalid IRC %u", param->irc);
 
@@ -2960,7 +2994,7 @@ int bt_iso_big_create(struct bt_le_ext_adv *padv, struct bt_iso_big_create_param
 	struct bt_iso_chan **bis_channels;
 	int err;
 	struct bt_iso_big *big;
-	bool advanced = false;
+	bool is_test_params = false;
 
 	if (padv == NULL) {
 		LOG_DBG("padv is NULL");
@@ -2983,10 +3017,10 @@ int bt_iso_big_create(struct bt_le_ext_adv *padv, struct bt_iso_big_create_param
 	}
 
 #if defined(CONFIG_BT_ISO_TEST_PARAMS)
-	advanced = is_advanced_big_param(param);
+	is_test_params = is_test_big_param(param);
 #endif /* CONFIG_BT_ISO_TEST_PARAMS */
 
-	if (!valid_big_param(param, advanced)) {
+	if (!valid_big_param(param, is_test_params)) {
 		LOG_DBG("Invalid BIG parameters");
 
 		return -EINVAL;
@@ -3014,7 +3048,7 @@ int bt_iso_big_create(struct bt_le_ext_adv *padv, struct bt_iso_big_create_param
 
 	big->num_bis = param->num_bis;
 
-	if (!advanced) {
+	if (!is_test_params) {
 		err = hci_le_create_big(padv, big, param);
 #if defined(CONFIG_BT_ISO_TEST_PARAMS)
 	} else {
@@ -3143,7 +3177,7 @@ void hci_le_big_terminate(struct net_buf *buf)
 }
 #endif /* CONFIG_BT_ISO_BROADCASTER */
 
-static int hci_le_terminate_big(struct bt_iso_big *big)
+static int hci_le_terminate_big(uint8_t big_handle)
 {
 	struct bt_hci_cp_le_terminate_big *req;
 	struct net_buf *buf;
@@ -3154,13 +3188,13 @@ static int hci_le_terminate_big(struct bt_iso_big *big)
 	}
 
 	req = net_buf_add(buf, sizeof(*req));
-	req->big_handle = big->handle;
+	req->big_handle = big_handle;
 	req->reason = BT_HCI_ERR_REMOTE_USER_TERM_CONN;
 
-	return bt_hci_cmd_send_sync(BT_HCI_OP_LE_TERMINATE_BIG, buf, NULL);
+	return bt_hci_cmd_send_sync(BT_HCI_OP_LE_TERMINATE_BIG, net_buf_take_plain(&buf), NULL);
 }
 
-static int hci_le_big_sync_term(struct bt_iso_big *big)
+static int hci_le_big_sync_term(uint8_t big_handle)
 {
 	struct bt_hci_cp_le_big_terminate_sync *req;
 	struct bt_hci_rp_le_big_terminate_sync *evt;
@@ -3174,14 +3208,14 @@ static int hci_le_big_sync_term(struct bt_iso_big *big)
 	}
 
 	req = net_buf_add(buf, sizeof(*req));
-	req->big_handle = big->handle;
-	err = bt_hci_cmd_send_sync(BT_HCI_OP_LE_BIG_TERMINATE_SYNC, buf, &rsp);
+	req->big_handle = big_handle;
+	err = bt_hci_cmd_send_sync(BT_HCI_OP_LE_BIG_TERMINATE_SYNC, net_buf_take_plain(&buf), &rsp);
 	if (err) {
 		return err;
 	}
 
 	evt = (struct bt_hci_rp_le_big_terminate_sync *)rsp->data;
-	if (evt->status || (evt->big_handle != big->handle)) {
+	if (evt->status != BT_HCI_ERR_SUCCESS || evt->big_handle != big_handle) {
 		err = -EIO;
 	}
 
@@ -3192,7 +3226,9 @@ static int hci_le_big_sync_term(struct bt_iso_big *big)
 
 int bt_iso_big_terminate(struct bt_iso_big *big)
 {
+	enum bt_iso_chan_type type;
 	struct bt_iso_chan *bis;
+	uint8_t big_handle;
 	int err;
 
 	if (big == NULL) {
@@ -3200,12 +3236,24 @@ int bt_iso_big_terminate(struct bt_iso_big *big)
 		return -EINVAL;
 	}
 
+	/* Controller events such as BIG Sync Lost tear the BIG down on the RX workqueue. That
+	 * path does not take the host lock (bt_dev_lock()) and relies on cooperative scheduling:
+	 * hold the scheduler lock as well, so that it cannot preempt a preemptible caller
+	 * between the checks and the reads below.
+	 */
+	bt_dev_lock();
+	k_sched_lock();
+
 	if (!atomic_test_bit(big->flags, BT_BIG_INITIALIZED) || !big->num_bis) {
+		k_sched_unlock();
+		bt_dev_unlock();
 		LOG_DBG("BIG not initialized");
 		return -EINVAL;
 	}
 
 	if (atomic_test_bit(big->flags, BT_BIG_BUSY)) {
+		k_sched_unlock();
+		bt_dev_unlock();
 		LOG_DBG("BIG %p is busy", big);
 		return -EBUSY;
 	}
@@ -3213,9 +3261,14 @@ int bt_iso_big_terminate(struct bt_iso_big *big)
 	bis = SYS_SLIST_PEEK_HEAD_CONTAINER(&big->bis_channels, bis, node);
 	__ASSERT(bis != NULL, "bis was NULL");
 
-	if (IS_ENABLED(CONFIG_BT_ISO_BROADCASTER) &&
-	    bis->iso->iso.info.type == BT_ISO_CHAN_TYPE_BROADCASTER) {
-		err = hci_le_terminate_big(big);
+	big_handle = big->handle;
+	type = bis->iso->iso.info.type;
+
+	k_sched_unlock();
+	bt_dev_unlock();
+
+	if (IS_ENABLED(CONFIG_BT_ISO_BROADCASTER) && type == BT_ISO_CHAN_TYPE_BROADCASTER) {
+		err = hci_le_terminate_big(big_handle);
 
 		/* Wait for BT_HCI_EVT_LE_BIG_TERMINATE before cleaning up
 		 * the BIG in hci_le_big_terminate
@@ -3226,8 +3279,8 @@ int bt_iso_big_terminate(struct bt_iso_big *big)
 			}
 		}
 	} else if (IS_ENABLED(CONFIG_BT_ISO_SYNC_RECEIVER) &&
-		   bis->iso->iso.info.type == BT_ISO_CHAN_TYPE_SYNC_RECEIVER) {
-		err = hci_le_big_sync_term(big);
+		   type == BT_ISO_CHAN_TYPE_SYNC_RECEIVER) {
+		err = hci_le_big_sync_term(big_handle);
 
 		if (!err) {
 			big_disconnect(big, BT_HCI_ERR_LOCALHOST_TERM_CONN);
@@ -3393,7 +3446,7 @@ static int hci_le_big_create_sync(const struct bt_le_per_adv_sync *sync, struct 
 	}
 
 	bt_hci_cmd_state_set_init(buf, &state, big->flags, BT_BIG_SYNCING, true);
-	err = bt_hci_cmd_send_sync(BT_HCI_OP_LE_BIG_CREATE_SYNC, buf, NULL);
+	err = bt_hci_cmd_send_sync(BT_HCI_OP_LE_BIG_CREATE_SYNC, net_buf_take_plain(&buf), NULL);
 
 	return err;
 }
@@ -3528,20 +3581,32 @@ int bt_iso_big_sync(struct bt_le_per_adv_sync *sync, struct bt_iso_big_sync_para
 
 void bt_iso_reset(void)
 {
-#if defined(CONFIG_BT_ISO_CENTRAL)
-	for (size_t i = 0U; i < ARRAY_SIZE(cigs); i++) {
-		struct bt_iso_cig *cig = &cigs[i];
-		struct bt_iso_chan *cis;
+	/* After the controller reset no event reports the end of a CIS */
+	ARRAY_FOR_EACH_PTR(iso_conns, iso_conn) {
+		struct bt_conn *iso = bt_conn_ref(iso_conn);
+		struct bt_iso_chan *chan;
 
-		SYS_SLIST_FOR_EACH_CONTAINER(&cig->cis_channels, cis, node) {
-			if (cis->state != BT_ISO_STATE_DISCONNECTED) {
-				cis->iso->err = BT_HCI_ERR_UNSPECIFIED;
-
-				bt_iso_chan_disconnected(cis, BT_HCI_ERR_UNSPECIFIED);
-			}
+		if (iso == NULL) {
+			continue;
 		}
 
-		cleanup_cig(cig);
+		/* No more fragments come after the controller reset */
+		bt_conn_reset_rx_state(iso);
+
+		chan = iso->iso.chan;
+		if ((iso->iso.info.type == BT_ISO_CHAN_TYPE_CENTRAL ||
+		     iso->iso.info.type == BT_ISO_CHAN_TYPE_PERIPHERAL) &&
+		    chan != NULL && chan->state != BT_ISO_STATE_DISCONNECTED) {
+			iso->err = BT_HCI_ERR_UNSPECIFIED;
+			bt_iso_chan_disconnected(chan, BT_HCI_ERR_UNSPECIFIED);
+		}
+
+		bt_conn_unref(iso);
+	}
+
+#if defined(CONFIG_BT_ISO_CENTRAL)
+	for (size_t i = 0U; i < ARRAY_SIZE(cigs); i++) {
+		cleanup_cig(&cigs[i]);
 	}
 #endif /* CONFIG_BT_ISO_CENTRAL */
 

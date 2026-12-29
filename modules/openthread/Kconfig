@@ -170,7 +170,7 @@ config OPENTHREAD_SHELL
 	bool "OpenThread shell"
 	depends on SHELL
 
-config MBEDTLS_PROMPTLESS
+config PSA_PROMPTLESS
 	default y if OPENTHREAD_SECURITY_DEFAULT_CONFIG
 
 choice OPENTHREAD_SECURITY_CONFIG
@@ -301,7 +301,7 @@ endif # OPENTHREAD_SECURITY_DEFAULT_CONFIG
 
 config OPENTHREAD_MBEDTLS_LIB_NAME
 	string "mbedtls lib name"
-	default "mbedtls_iface"
+	default "mbedtls tfpsacrypto"
 	help
 	  This option allows to specify one or more mbedtls library files to be
 	  linked with OpenThread. Separate multiple values with space " ".

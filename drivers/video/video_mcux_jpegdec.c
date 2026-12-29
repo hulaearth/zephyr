@@ -5,6 +5,7 @@
  */
 
 #include <errno.h>
+#include <zephyr/cache.h>
 #include <zephyr/drivers/clock_control.h>
 #include <zephyr/drivers/video.h>
 #include <zephyr/irq.h>
@@ -177,6 +178,12 @@ static void mcux_jpegdec_decode_one_frame(const struct device *dev)
 			data->decoder_despt.config.outBufAddr0 +
 			data->m2m.out.fmt.pitch * data->m2m.out.fmt.height;
 	}
+
+#if defined(CONFIG_CACHE_MANAGEMENT) && defined(CONFIG_DCACHE)
+	sys_cache_data_flush_range(current_in->buffer, current_in->bytesused);
+	sys_cache_data_flush_range(&data->decoder_despt, sizeof(data->decoder_despt));
+	sys_cache_data_flush_and_invd_range(current_out->buffer, current_out->size);
+#endif
 
 	/* Start the decoding of next frame. */
 	JPEGDEC_EnableSlotNextDescpt((JPEG_DECODER_Type *)&config->base, 0);
@@ -567,6 +574,9 @@ static void mcux_jpegdec_isr(const struct device *dev)
 	/* Decode complete. */
 	if ((flag & kJPEGDEC_DecodeCompleteFlag) != 0U) {
 		current_out->bytesused = data->m2m.out.fmt.size;
+#if defined(CONFIG_CACHE_MANAGEMENT) && defined(CONFIG_DCACHE)
+		sys_cache_data_invd_range(current_out->buffer, current_out->size);
+#endif
 	}
 
 	/* Error occur, this output buffer is broken, no valid data can be used. */
@@ -623,7 +633,7 @@ static void mcux_jpegdec_isr(const struct device *dev)
 			((clock_control_subsys_t)DT_INST_CLOCKS_CELL(n, name)),			\
 			((clock_control_subsys_t)0U)),						\
 	};											\
-	DEVICE_DT_INST_DEFINE(n, &mcux_jpegdec_init, NULL, &mcux_jpegdec_data_##n,		\
+	DEVICE_DT_INST_DEFINE(n, mcux_jpegdec_init, NULL, &mcux_jpegdec_data_##n,		\
 		&mcux_jpegdec_config_##n, POST_KERNEL, CONFIG_VIDEO_INIT_PRIORITY,		\
 		&mcux_jpegdec_driver_api);							\
 	VIDEO_DEVICE_DEFINE(jpegdec_##n, DEVICE_DT_INST_GET(n), NULL);

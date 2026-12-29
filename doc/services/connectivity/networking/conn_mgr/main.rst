@@ -110,6 +110,10 @@ Usage
 
 Connectivity monitoring is enabled if the :kconfig:option:`CONFIG_NET_CONNECTION_MANAGER` Kconfig option is enabled.
 
+Connectivity monitoring tracks only the ifaces whose index is at most the larger of :kconfig:option:`CONFIG_NET_IF_MAX_IPV4_COUNT` and :kconfig:option:`CONFIG_NET_IF_MAX_IPV6_COUNT` (of the enabled IP versions).
+Ifaces with a higher index are not monitored and do not count towards readiness, even when they have an IP address; a warning is logged at boot if there are more ifaces.
+To monitor all ifaces, set one of these options to at least the number of ifaces.
+
 To receive connectivity updates, create and register a listener for the :c:macro:`NET_EVENT_L4_CONNECTED` and :c:macro:`NET_EVENT_L4_DISCONNECTED` :ref:`network management <net_mgmt_interface>` events:
 
 .. code-block:: c
@@ -233,6 +237,7 @@ All flags in its mask must be set:
 .. note::
    Do not call this function with a non-zero timeout from a :ref:`network management <net_mgmt_interface>` event callback or from the work queue that delivers network management events.
    When the :kconfig:option:`CONFIG_NET_MGMT_EVENT_SYSTEM_WORKQUEUE` Kconfig option is enabled, the restriction applies to the system work queue, because events are delivered on it.
+   When the :kconfig:option:`CONFIG_NET_MGMT_EVENT_NET_WORKQUEUE` Kconfig option is enabled, it applies to the networking work queue.
 
 To retry after a failed connection attempt, pass a ``last_seen`` value to :c:func:`conn_mgr_wait_ready`.
 Set it to 0 before the first call and do not change it afterwards.

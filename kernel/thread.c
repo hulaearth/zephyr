@@ -780,16 +780,20 @@ static inline void init_thread_name(struct k_thread *thread, const char *name)
 }
 
 /* Set the thread's initial SMP CPU affinity mask. */
-static inline void init_thread_cpu_mask(struct k_thread *thread)
+static inline void init_thread_cpu_mask(struct k_thread *thread, k_thread_entry_t entry)
 {
 #ifdef CONFIG_SCHED_CPU_MASK
 	if (IS_ENABLED(CONFIG_SCHED_CPU_MASK_PIN_ONLY)) {
 		thread->base.cpu_mask = 1; /* must specify only one cpu */
+	} else if (IS_ENABLED(CONFIG_SCHED_CPU_MASK_DEFAULT_SINGLE_CPU) &&
+		   !z_is_idle_thread_entry(entry)) {
+		thread->base.cpu_mask = BIT(0); /* default to logical cpu 0 */
 	} else {
 		thread->base.cpu_mask = -1; /* allow all cpus */
 	}
 #else
 	ARG_UNUSED(thread);
+	ARG_UNUSED(entry);
 #endif /* CONFIG_SCHED_CPU_MASK */
 }
 
@@ -876,6 +880,9 @@ char *z_setup_new_thread(struct k_thread *new_thread,
 
 	thread_abort_cleanup_check_reuse(new_thread);
 	init_thread_obj_core(new_thread);
+#if defined(CONFIG_USERSPACE) || defined(CONFIG_DYNAMIC_THREAD)
+	new_thread->stack_obj = stack;
+#endif /* CONFIG_USERSPACE || CONFIG_DYNAMIC_THREAD */
 	z_thread_user_init(new_thread, stack, options);
 
 	z_waitq_init(&new_thread->join_queue);
@@ -902,7 +909,7 @@ char *z_setup_new_thread(struct k_thread *new_thread,
 	init_thread_custom_data(new_thread);
 	add_thread_to_monitor(new_thread, entry, p1, p2, p3);
 	init_thread_name(new_thread, name);
-	init_thread_cpu_mask(new_thread);
+	init_thread_cpu_mask(new_thread, entry);
 	init_thread_from_parent(new_thread, _current, options);
 
 	/* _current may be NULL if the dummy thread is not used */
@@ -1055,8 +1062,8 @@ k_tid_t z_impl_k_thread_create(struct k_thread *new_thread,
 {
 	__ASSERT(!arch_is_in_isr(), "Threads may not be created in ISRs");
 
-	z_setup_new_thread(new_thread, stack, stack_size, entry, p1, p2, p3,
-			  prio, options, NULL);
+	(void)z_setup_new_thread(new_thread, stack, stack_size, entry, p1, p2, p3, prio, options,
+				 NULL);
 
 	thread_schedule_new(new_thread, delay);
 
@@ -1341,7 +1348,7 @@ int z_vrfy_k_thread_stack_space_get(const struct k_thread *thread,
 #endif /* CONFIG_USERSPACE */
 #endif /* CONFIG_INIT_STACKS && CONFIG_THREAD_STACK_INFO */
 
-#ifdef CONFIG_USERSPACE
+#if defined(CONFIG_USERSPACE) && defined(CONFIG_SYS_CLOCK_EXISTS)
 static inline k_ticks_t z_vrfy_k_thread_timeout_remaining_ticks(
 						    const struct k_thread *thread)
 {
@@ -1357,7 +1364,7 @@ static inline k_ticks_t z_vrfy_k_thread_timeout_expires_ticks(
 	return z_impl_k_thread_timeout_expires_ticks(thread);
 }
 #include <zephyr/syscalls/k_thread_timeout_expires_ticks_mrsh.c>
-#endif /* CONFIG_USERSPACE */
+#endif /* CONFIG_USERSPACE && CONFIG_SYS_CLOCK_EXISTS */
 
 #ifdef CONFIG_INSTRUMENT_THREAD_SWITCHING
 void z_thread_mark_switched_in(void)
@@ -1480,7 +1487,7 @@ static void unmap_thread_stack(void *addr, size_t sz)
 }
 #endif /* CONFIG_THREAD_STACK_MEM_MAPPED */
 
-void defer_thread_cleanup(struct k_thread *thread)
+static void defer_thread_cleanup(struct k_thread *thread)
 {
 	/* Note when adding new deferred cleanup steps:
 	 * - The thread object may have been overwritten by the time
@@ -1512,7 +1519,7 @@ void defer_thread_cleanup(struct k_thread *thread)
 #endif /* CONFIG_THREAD_STACK_MEM_MAPPED */
 }
 
-void do_deferred_thread_cleanup(void)
+static void do_deferred_thread_cleanup(void)
 {
 	/* Note when adding new actual cleanup steps:
 	 * - The thread object may have been overwritten when this is
@@ -1528,7 +1535,7 @@ void do_deferred_thread_cleanup(void)
 #endif /* CONFIG_THREAD_STACK_MEM_MAPPED */
 }
 
-void do_thread_cleanup(struct k_thread *thread)
+static void do_thread_cleanup(struct k_thread *thread)
 {
 	/* This is only for threads which are no longer running and are not
 	 * the current thread, so the thread object is still valid here and
@@ -1813,7 +1820,7 @@ int z_impl_k_thread_join(struct k_thread *thread, k_timeout_t timeout)
 	} else {
 		__ASSERT(!arch_is_in_isr(), "cannot join in ISR");
 		z_sched_add_to_waitq_locked(_current, &thread->join_queue);
-		z_add_thread_timeout(_current, timeout);
+		(void)z_add_thread_timeout(_current, z_thread_timeout, timeout);
 
 		SYS_PORT_TRACING_OBJ_FUNC_BLOCKING(k_thread, join, thread, timeout);
 		ret = z_swap_locked(key);

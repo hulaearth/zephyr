@@ -146,8 +146,7 @@ extern const uintptr_t _irq_vector_table[];
 #define TEST_NUM_IRQS	CONFIG_NUM_IRQS
 #endif
 
-#define TEST_IRQ_TABLE_SIZE	(IRQ_TABLE_SIZE - \
-				 (CONFIG_NUM_IRQS - TEST_NUM_IRQS))
+#define TEST_IRQ_TABLE_SIZE	(TEST_NUM_IRQS - CONFIG_GEN_IRQ_START_VECTOR)
 #define IRQ_LINE(offset)	(TEST_NUM_IRQS - ((offset) + 1))
 #define TABLE_INDEX(offset)	(TEST_IRQ_TABLE_SIZE - ((offset) + 1))
 #define TRIG_CHECK_SIZE		6
@@ -329,7 +328,6 @@ static int check_sw_isr(void *isr, uintptr_t arg, int offset)
  * And all irq handler should get called.
  *
  * @see IRQ_DIRECT_CONNECT(), irq_enable()
- *
  */
 ZTEST(gen_isr_table, test_build_time_direct_interrupt)
 {
@@ -342,7 +340,7 @@ ZTEST(gen_isr_table, test_build_time_direct_interrupt)
 	irq_enable(IRQ_LINE(ISR1_OFFSET));
 	TC_PRINT("isr1 isr=%p irq=%d\n", isr1, IRQ_LINE(ISR1_OFFSET));
 	zassert_ok(check_vector(isr1, ISR1_OFFSET),
-			"check direct interrpt isr1 failed");
+			"check direct interrupt isr1 failed");
 #endif
 
 #ifdef ISR2_OFFSET
@@ -352,7 +350,7 @@ ZTEST(gen_isr_table, test_build_time_direct_interrupt)
 
 
 	zassert_ok(check_vector(isr2, ISR2_OFFSET),
-			"check direct interrpt isr2 failed");
+			"check direct interrupt isr2 failed");
 #endif
 #endif
 }
@@ -371,7 +369,6 @@ ZTEST(gen_isr_table, test_build_time_direct_interrupt)
  * And all irq handler should get called.
  *
  * @see IRQ_CONNECT(), irq_enable()
- *
  */
 ZTEST(gen_isr_table, test_build_time_interrupt)
 {
@@ -416,7 +413,6 @@ ZTEST(gen_isr_table, test_build_time_interrupt)
  * And all irq handler should get called.
  *
  * @see irq_connect_dynamic(), irq_enable()
- *
  */
 ZTEST(gen_isr_table, test_run_time_interrupt)
 {

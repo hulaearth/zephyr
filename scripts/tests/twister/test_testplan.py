@@ -317,6 +317,66 @@ def test_integration_platforms_scope(class_testplan, test_data,
     assert selected == expected_platforms
 
 
+# A scenario with platform_scope is built on those platforms whenever twister
+# selects the platforms, and on any platform that an option or the test
+# configuration asks for.
+#
+# The check_platform_scope scenario declares platform_scope: [demo_board_2],
+# which is x86 and not a default platform; demo_board_1 and demo_board_3 are arm
+# and default. check_scope_and_integration_platforms adds
+# integration_platforms: [demo_board_3] to that.
+@pytest.mark.parametrize("scenario, options, config, expected_platforms", [
+    ('check_platform_scope', {}, {}, {'demo_board_2'}),
+    ('check_platform_scope', {'all': True}, {}, {'demo_board_2'}),
+    ('check_platform_scope', {'integration': True}, {}, {'demo_board_2'}),
+    ('check_platform_scope', {'platform': ['demo_board_1']}, {}, {'demo_board_1'}),
+    ('check_platform_scope', {'arch': ['arm']}, {}, {'demo_board_1', 'demo_board_3'}),
+    ('check_platform_scope', {'platform_filter': 'arch == "arm"'}, {},
+     {'demo_board_1', 'demo_board_3'}),
+    ('check_platform_scope', {'integration': True, 'arch': ['arm']}, {},
+     {'demo_board_1', 'demo_board_3'}),
+    ('check_platform_scope', {},
+     {'override_default_platforms': True, 'default_platforms': ['demo_board_1']},
+     {'demo_board_1'}),
+    ('check_platform_scope', {}, {'increased_platform_scope': False},
+     {'demo_board_1', 'demo_board_3'}),
+    ('check_scope_and_integration_platforms', {}, {}, {'demo_board_2', 'demo_board_3'}),
+    ('check_scope_and_integration_platforms', {'integration': True}, {}, {'demo_board_3'}),
+    ('check_scope_and_integration_platforms', {},
+     {'options': {'integration_mode': ['test_integration.']}}, {'demo_board_3'}),
+], ids=[
+    "default", "all", "integration", "platform", "arch", "platform_filter",
+    "integration_arch", "config_default_platforms", "config_no_increased_scope",
+    "both_default", "both_integration", "both_integration_mode",
+])
+def test_platform_scope(class_testplan, test_data, scenario, options, config, expected_platforms):
+    plan = class_testplan
+
+    for attribute, value in config.items():
+        setattr(plan.test_config, attribute, value)
+
+    plan.env.board_roots = [os.path.abspath(os.path.join(test_data, "board_config"))]
+    plan.add_configurations()
+
+    plan.env.test_roots = [
+        os.path.join(test_data, "testsuites_integration", "tests"),
+    ]
+    plan.TEST_DEFINITION_FILENAME = ['test_data.yaml']
+    plan.add_testsuites()
+
+    for option, value in options.items():
+        setattr(plan.options, option, value)
+    plan.apply_filters()
+
+    selected = {
+        inst.platform.name.split('/')[0]
+        for key, inst in plan.instances.items()
+        if f'test_integration.{scenario}' in key
+        and inst.status != TwisterStatus.FILTER
+    }
+    assert selected == expected_platforms
+
+
 def get_testsuite_for_given_test(plan: TestPlan, testname: str) -> TestSuite | None:
     """ Helper function to get testsuite object for a given testname"""
     for _, testsuite in plan.testsuites.items():
@@ -2031,6 +2091,117 @@ def test_testplan_verify_platforms_existence(caplog):
 
     assert str(se.value) == '2'
     assert 'PLATFORM ERROR - unrecognized platform - some platform'
+
+
+def test_testplan_custom_board_revision_resolution_and_isolation():
+    testplan = TestPlan(env=mock_twister_env())
+
+    custom_board = Platform()
+    custom_board.name = 'my_board/stm32c071xx'
+    custom_board.normalized_name = 'my_board_stm32c071xx'
+    custom_board.aliases = ['my_board/stm32c071xx', 'my_board']
+    custom_board.revision_format = 'custom'
+
+    fixed_board = Platform()
+    fixed_board.name = 'fixed_board/soc0'
+    fixed_board.normalized_name = 'fixed_board_soc0'
+    fixed_board.aliases = ['fixed_board/soc0', 'fixed_board']
+    fixed_board.revision_format = 'letter'
+
+    testplan.platforms = [custom_board, fixed_board]
+    testplan.platform_names = [a for p in testplan.platforms for a in p.aliases]
+
+    # Resolve via short name and full qualified name; both must return the same cached instance
+    p_short = testplan.get_platform('my_board@rev_b')
+    p_full = testplan.get_platform('my_board@rev_b/stm32c071xx')
+    assert p_short is not None
+    assert p_short is p_full
+    assert p_short.name == 'my_board@rev_b/stm32c071xx'
+
+    # Materialized custom revision must not pollute testplan.platforms
+    assert p_short not in testplan.platforms
+    assert len(testplan.platforms) == 2
+
+    # verify_platforms_existence accepts custom revision and returns canonical target name
+    resolved = testplan.verify_platforms_existence(
+        ['my_board@rev_b', 'my_board@rev_b/stm32c071xx'],
+        'test_custom_rev',
+    )
+    assert resolved == ['my_board@rev_b/stm32c071xx', 'my_board@rev_b/stm32c071xx']
+
+    # Non-custom board and malformed revisions must still be rejected
+    assert testplan.get_platform('fixed_board@rev_b') is None
+    assert testplan.get_platform('my_board@../bad') is None
+    assert testplan.get_platform('my_board@') is None
+
+    with pytest.raises(SystemExit) as se:
+        testplan.verify_platforms_existence(['fixed_board@rev_b'], 'PLATFORM ERROR')
+    assert str(se.value) == '2'
+
+
+def test_testplan_custom_board_revision_apply_filters(class_testplan, test_data):
+    testplan = class_testplan
+    custom_board = Platform()
+    custom_board.name = 'my_board/stm32c071xx'
+    custom_board.normalized_name = 'my_board_stm32c071xx'
+    custom_board.aliases = ['my_board/stm32c071xx', 'my_board']
+    custom_board.revision_format = 'custom'
+    custom_board.arch = 'arm'
+    custom_board.type = 'mcu'
+    custom_board.supported_toolchains = ['zephyr']
+
+    testplan.platforms = [custom_board]
+    testplan.platform_names = [a for p in testplan.platforms for a in p.aliases]
+    testplan.default_platforms = []
+
+    suite = mock.Mock()
+    suite.id = 'sample.custom_rev'
+    suite.name = 'sample.custom_rev'
+    suite.integration_platforms = ['my_board@rev_b']
+    suite.platform_allow = ['my_board@rev_b']
+    suite.platform_exclude = []
+    suite.platform_scope = []
+    suite.harness_config = mock.Mock(required_devices=[])
+    suite.required_applications = []
+
+    testplan._resolve_suite_platform_names(suite)
+    assert suite.integration_platforms == ['my_board@rev_b/stm32c071xx']
+    assert suite.platform_allow == ['my_board@rev_b/stm32c071xx']
+
+    resolved = testplan._get_platforms_by_names(suite.integration_platforms)
+    assert len(resolved) == 1
+    assert resolved[0].name == 'my_board@rev_b/stm32c071xx'
+    assert resolved[0] not in testplan.platforms
+
+
+def test_testplan_custom_board_revision_enumerated_without_default():
+    testplan = TestPlan(env=mock_twister_env())
+
+    enum_custom = Platform()
+    enum_custom.name = 'enum_board@rev1/soc0'
+    enum_custom.normalized_name = 'enum_board@rev1_soc0'
+    enum_custom.aliases = ['enum_board@rev1/soc0', 'enum_board@rev1']
+    enum_custom.revision_format = 'custom'
+
+    enum_fixed = Platform()
+    enum_fixed.name = 'fixed_enum@A/soc0'
+    enum_fixed.normalized_name = 'fixed_enum@A_soc0'
+    enum_fixed.aliases = ['fixed_enum@A/soc0', 'fixed_enum@A']
+    enum_fixed.revision_format = 'letter'
+
+    testplan.platforms = [enum_custom, enum_fixed]
+    testplan.platform_names = [a for p in testplan.platforms for a in p.aliases]
+
+    p_full = testplan.get_platform('enum_board@rev2/soc0')
+    p_short = testplan.get_platform('enum_board@rev2')
+    assert p_full is not None
+    assert p_short is p_full
+    assert p_full.name == 'enum_board@rev2/soc0'
+    assert p_full.aliases == ['enum_board@rev2/soc0', 'enum_board@rev2']
+    assert p_full not in testplan.platforms
+
+    assert testplan.get_platform('fixed_enum@B/soc0') is None
+    assert testplan.get_platform('fixed_enum@B') is None
 
 
 TESTDATA_12 = [

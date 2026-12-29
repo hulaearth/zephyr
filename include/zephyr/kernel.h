@@ -1275,7 +1275,8 @@ int k_thread_cpu_mask_enable_all(k_tid_t thread);
  *
  * @param thread Thread to operate upon
  * @param cpu CPU index
- * @return Zero on success, otherwise error code
+ * @retval 0 Success
+ * @retval -EINVAL @p cpu is out of range, or the thread is currently runnable
  */
 int k_thread_cpu_mask_enable(k_tid_t thread, int cpu);
 
@@ -1294,7 +1295,8 @@ int k_thread_cpu_mask_enable(k_tid_t thread, int cpu);
  *
  * @param thread Thread to operate upon
  * @param cpu CPU index
- * @return Zero on success, otherwise error code
+ * @retval 0 Success
+ * @retval -EINVAL @p cpu is out of range, or the thread is currently runnable
  */
 int k_thread_cpu_mask_disable(k_tid_t thread, int cpu);
 
@@ -1306,7 +1308,8 @@ int k_thread_cpu_mask_disable(k_tid_t thread, int cpu);
  *
  * @param thread Thread to operate upon
  * @param cpu CPU index
- * @return Zero on success, otherwise error code
+ * @retval 0 Success
+ * @retval -EINVAL @p cpu is out of range, or the thread is currently runnable
  */
 int k_thread_cpu_pin(k_tid_t thread, int cpu);
 #endif
@@ -2213,6 +2216,16 @@ int k_timer_cleanup(struct k_timer *timer);
  */
 __syscall int64_t k_uptime_ticks(void);
 
+#ifndef CONFIG_SYS_CLOCK_EXISTS
+/* The syscall and its wrapper are declared unconditionally; report zero
+ * uptime when the kernel keeps no clock.
+ */
+static inline int64_t z_impl_k_uptime_ticks(void)
+{
+	return 0;
+}
+#endif /* CONFIG_SYS_CLOCK_EXISTS */
+
 /**
  * @brief Get system uptime.
  *
@@ -2412,11 +2425,12 @@ __syscall void k_queue_init(struct k_queue *queue);
  * This routine causes the first thread pending on @a queue, if any, to return
  * from k_queue_get() with a null value, as if its timeout had expired.
  *
- * A thread waiting in k_poll() is woken with -EINTR and the
- * K_POLL_STATE_CANCELLED state, and as described above a subsequent call to
- * k_queue_get() returns a null value.
+ * Every k_poll() call waiting on @a queue is woken with -EINTR and the
+ * K_POLL_STATE_CANCELLED state, and every k_work_poll item waiting on it is
+ * submitted. As described above a subsequent call to k_queue_get() returns a
+ * null value.
  *
- * @note Does nothing when no thread is waiting on @a queue.
+ * @note Does nothing when no thread or k_work_poll item is waiting on @a queue.
  *
  * @isr_ok
  *
@@ -3166,11 +3180,12 @@ struct k_fifo {
  * @brief Cancel waiting on a FIFO queue.
  *
  * This routine causes the first thread pending on @a fifo, if any, to return
- * from k_fifo_get() with a null value, as if its timeout had expired. A thread
- * waiting in k_poll() is woken with -EINTR and the K_POLL_STATE_CANCELLED
- * state.
+ * from k_fifo_get() with a null value, as if its timeout had expired. Every
+ * k_poll() call waiting on @a fifo is woken with -EINTR and the
+ * K_POLL_STATE_CANCELLED state, and every k_work_poll item waiting on it is
+ * submitted.
  *
- * @note Does nothing when no thread is waiting on @a fifo.
+ * @note Does nothing when no thread or k_work_poll item is waiting on @a fifo.
  *
  * @isr_ok
  *
@@ -3730,7 +3745,7 @@ __syscall int k_stack_pop(struct k_stack *stack, stack_data_t *data,
  */
 #define K_STACK_DEFINE(name, stack_num_entries)                \
 	stack_data_t __noinit                                  \
-		_k_stack_buf_##name[stack_num_entries];        \
+		_k_stack_buf_##name[(stack_num_entries)];      \
 	STRUCT_SECTION_ITERABLE(k_stack, name) =               \
 		Z_STACK_INITIALIZER(name, _k_stack_buf_##name, \
 				    stack_num_entries)
@@ -3779,6 +3794,10 @@ struct k_mutex {
 #ifdef CONFIG_OBJ_CORE_MUTEX
 	struct k_obj_core obj_core;
 #endif
+#ifdef CONFIG_MUTEX_VALIDATE
+	/** Sentinel written to K_MUTEX_MAGIC by k_mutex_init() and Z_MUTEX_INITIALIZER. */
+	uintptr_t magic;
+#endif
 /**
  * INTERNAL_HIDDEN @endcond
  */
@@ -3793,12 +3812,21 @@ struct k_mutex {
 #define Z_MUTEX_HELD_NODE_INIT
 #endif
 
+#ifdef CONFIG_MUTEX_VALIDATE
+/** Magic sentinel for k_mutex, equal to K_OBJ_TYPE_MUTEX_ID ("MUTX"). */
+#define K_MUTEX_MAGIC K_OBJ_TYPE_MUTEX_ID
+#define Z_MUTEX_MAGIC_INIT .magic = K_MUTEX_MAGIC,
+#else
+#define Z_MUTEX_MAGIC_INIT
+#endif
+
 #define Z_MUTEX_INITIALIZER(obj) \
 	{ \
 	.wait_q = Z_WAIT_Q_INIT(&(obj).wait_q), \
 	.owner = NULL, \
 	.lock_count = 0, \
 	Z_MUTEX_HELD_NODE_INIT \
+	Z_MUTEX_MAGIC_INIT \
 	}
 /**
  * INTERNAL_HIDDEN @endcond
@@ -3823,6 +3851,14 @@ struct k_mutex {
  * This routine initializes a mutex object, prior to its first use.
  *
  * Upon completion, the mutex is available and does not have an owner.
+ *
+ * A mutex must not be re-initialized while it is locked. When
+ * @kconfig{CONFIG_MUTEX_VALIDATE} is enabled, k_mutex_init() asserts if it is.
+ *
+ * @note When the mutex must be accessible from user mode, use
+ *       k_object_alloc(K_OBJ_MUTEX) followed by k_mutex_init(). Memory
+ *       allocated with k_malloc() is not registered in the kernel object
+ *       table.
  *
  * @param mutex Address of the mutex.
  *
@@ -3877,8 +3913,8 @@ __syscall int k_mutex_lock(struct k_mutex *mutex, k_timeout_t timeout);
  * @param mutex Address of the mutex.
  *
  * @retval 0 Mutex unlocked.
- * @retval -EPERM The current thread does not own the mutex
- * @retval -EINVAL The mutex is not locked
+ * @retval -EPERM The current thread does not own the mutex.
+ * @retval -EINVAL The mutex is not locked.
  *
  */
 __syscall int k_mutex_unlock(struct k_mutex *mutex);
@@ -5605,12 +5641,15 @@ struct k_msgq_attrs {
  *       instead.
  *
  * @param q_name Name of the message queue.
- * @param q_msg_size Message size (in bytes).
- * @param q_max_msgs Maximum number of messages that can be queued.
+ * @param q_msg_size Message size (in bytes). Must not be zero.
+ * @param q_max_msgs Maximum number of messages that can be queued. Must not
+ *                   be zero.
  * @param q_align Alignment of the message queue's ring buffer (power of 2).
  *
  */
 #define K_MSGQ_DEFINE(q_name, q_msg_size, q_max_msgs, q_align)		\
+	BUILD_ASSERT((q_msg_size) > 0, "q_msg_size must not be zero");	\
+	BUILD_ASSERT((q_max_msgs) > 0, "q_max_msgs must not be zero");	\
 	static char __noinit __aligned(q_align)				\
 		_k_fifo_buf_##q_name[(q_max_msgs) * (q_msg_size)];	\
 	STRUCT_SECTION_ITERABLE(k_msgq, q_name) =			\
@@ -5625,12 +5664,15 @@ struct k_msgq_attrs {
  * ring buffer is not necessary, setting @a q_align to 1 is sufficient.
  *
  * @param q_name Name of the message queue.
- * @param q_msg_size Message size (in bytes).
- * @param q_max_msgs Maximum number of messages that can be queued.
+ * @param q_msg_size Message size (in bytes). Must not be zero.
+ * @param q_max_msgs Maximum number of messages that can be queued. Must not
+ *                   be zero.
  * @param q_align Alignment of the message queue's ring buffer (power of 2).
  *
  */
 #define K_MSGQ_DEFINE_STATIC(q_name, q_msg_size, q_max_msgs, q_align)	\
+	BUILD_ASSERT((q_msg_size) > 0, "q_msg_size must not be zero");	\
+	BUILD_ASSERT((q_max_msgs) > 0, "q_max_msgs must not be zero");	\
 	static char __noinit __aligned(q_align)				\
 		_k_fifo_buf_##q_name[(q_max_msgs) * (q_msg_size)];	\
 	static STRUCT_SECTION_ITERABLE(k_msgq, q_name) =		\
@@ -5654,7 +5696,8 @@ struct k_msgq_attrs {
  *
  * @param q_name Name of the message queue.
  * @param q_msg_type Type of each message.
- * @param q_max_msgs Maximum number of messages that can be queued.
+ * @param q_max_msgs Maximum number of messages that can be queued. Must not
+ *                   be zero.
  */
 #define K_MSGQ_DEFINE_TYPE(q_name, q_msg_type, q_max_msgs) \
 	K_MSGQ_DEFINE(q_name, sizeof(q_msg_type), q_max_msgs, __alignof(q_msg_type))
@@ -5668,7 +5711,8 @@ struct k_msgq_attrs {
  *
  * @param q_name Name of the message queue.
  * @param q_msg_type Type of each message.
- * @param q_max_msgs Maximum number of messages that can be queued.
+ * @param q_max_msgs Maximum number of messages that can be queued. Must not
+ *                   be zero.
  */
 #define K_MSGQ_DEFINE_STATIC_TYPE(q_name, q_msg_type, q_max_msgs) \
 	K_MSGQ_DEFINE_STATIC(q_name, sizeof(q_msg_type), q_max_msgs, __alignof(q_msg_type))
@@ -5684,8 +5728,9 @@ struct k_msgq_attrs {
  *
  * @param msgq Address of the message queue.
  * @param buffer Pointer to ring buffer that holds queued messages.
- * @param msg_size Message size (in bytes).
- * @param max_msgs Maximum number of messages that can be queued.
+ * @param msg_size Message size (in bytes), must not be zero.
+ * @param max_msgs Maximum number of messages that can be queued, must not be
+ *	zero.
  */
 void k_msgq_init(struct k_msgq *msgq, char *buffer, size_t msg_size,
 		 uint32_t max_msgs);
@@ -5706,8 +5751,8 @@ void k_msgq_init(struct k_msgq *msgq, char *buffer, size_t msg_size,
  * @param max_msgs Maximum number of messages that can be queued.
  *
  * @return 0 on success, -ENOMEM if there was insufficient memory in the
- *	thread's resource pool, or -EINVAL if the size parameters cause
- *	an integer overflow.
+ *	thread's resource pool, or -EINVAL if @p msg_size or @p max_msgs is
+ *	zero or the size parameters cause an integer overflow.
  */
 __syscall int k_msgq_alloc_init(struct k_msgq *msgq, size_t msg_size,
 				uint32_t max_msgs);
@@ -6773,6 +6818,27 @@ void k_heap_free(struct k_heap *h, void *mem) __attribute_nonnull(1);
 	}
 
 /**
+ * @brief Define a static k_heap in the specified linker section in a private (static) scope.
+ *
+ * Same as Z_HEAP_DEFINE_IN_SECT(), but both the memory region and the k_heap object have
+ * internal linkage.
+ *
+ * @param name Symbol name for the struct k_heap object
+ * @param bytes Size of memory region, in bytes
+ * @param in_section Section attribute specifier such as Z_GENERIC_SECTION.
+ */
+#define Z_HEAP_DEFINE_IN_SECT_STATIC(name, bytes, in_section)	\
+	static char in_section					\
+	     __aligned(8) /* CHUNK_UNIT */			\
+	     kheap_##name[MAX(bytes, Z_HEAP_MIN_SIZE)];		\
+	static STRUCT_SECTION_ITERABLE(k_heap, name) = {	\
+		.heap = {					\
+			.init_mem = kheap_##name,		\
+			.init_bytes = MAX(bytes, Z_HEAP_MIN_SIZE), \
+		 },						\
+	}
+
+/**
  * @brief Define a static k_heap
  *
  * This macro defines and initializes a static memory region and
@@ -6789,6 +6855,26 @@ void k_heap_free(struct k_heap *h, void *mem) __attribute_nonnull(1);
 #define K_HEAP_DEFINE(name, bytes)				\
 	Z_HEAP_DEFINE_IN_SECT(name, bytes,			\
 			      __noinit_named(kheap_buf_##name))
+
+/**
+ * @brief Define a static k_heap in a private (static) scope.
+ *
+ * This macro defines and initializes a static memory region and
+ * k_heap of the requested size. Both have internal linkage, so the
+ * heap is only visible in the translation unit that defines it.
+ * After kernel start, &name can be used as if k_heap_init() had been
+ * called.
+ *
+ * Note that this macro enforces a minimum size on the memory region
+ * to accommodate metadata requirements.  Very small heaps will be
+ * padded to fit.
+ *
+ * @param name Symbol name for the struct k_heap object
+ * @param bytes Size of memory region, in bytes
+ */
+#define K_HEAP_DEFINE_STATIC(name, bytes)			\
+	Z_HEAP_DEFINE_IN_SECT_STATIC(name, bytes,		\
+				     __noinit_named(kheap_buf_##name))
 
 /**
  * @brief Define a static k_heap in uncached memory

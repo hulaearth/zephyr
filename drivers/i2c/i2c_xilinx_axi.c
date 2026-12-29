@@ -70,6 +70,8 @@ static void i2c_xilinx_axi_target_setup(const struct device *dev, struct i2c_tar
 
 static int i2c_xilinx_axi_target_register(const struct device *dev, struct i2c_target_config *cfg)
 {
+	DEVICE_DT_ASSUME_ANY(dev, xlnx_xps_iic_2_1, xlnx_xps_iic_2_00_a);
+
 	struct i2c_xilinx_axi_data *data = dev->data;
 	k_spinlock_key_t key;
 	int ret;
@@ -100,6 +102,8 @@ out_unlock:
 
 static int i2c_xilinx_axi_target_unregister(const struct device *dev, struct i2c_target_config *cfg)
 {
+	DEVICE_DT_ASSUME_ANY(dev, xlnx_xps_iic_2_1, xlnx_xps_iic_2_00_a);
+
 	struct i2c_xilinx_axi_data *data = dev->data;
 	mm_reg_t base = DEVICE_MMIO_GET(dev);
 	k_spinlock_key_t key;
@@ -220,6 +224,8 @@ static void i2c_xilinx_axi_target_isr(const struct device *dev, uint32_t *int_st
 
 static void i2c_xilinx_axi_isr(const struct device *dev)
 {
+	DEVICE_DT_ASSUME_ANY(dev, xlnx_xps_iic_2_1, xlnx_xps_iic_2_00_a);
+
 	struct i2c_xilinx_axi_data *data = dev->data;
 	mm_reg_t base = DEVICE_MMIO_GET(dev);
 	const k_spinlock_key_t key = k_spin_lock(&data->lock);
@@ -257,6 +263,8 @@ static void i2c_xilinx_axi_isr(const struct device *dev)
 
 static int i2c_xilinx_axi_configure(const struct device *dev, uint32_t dev_config)
 {
+	DEVICE_DT_ASSUME_ANY(dev, xlnx_xps_iic_2_1, xlnx_xps_iic_2_00_a);
+
 	mm_reg_t base = DEVICE_MMIO_GET(dev);
 
 	LOG_INF("Configuring %s at 0x%08" PRIxPTR, dev->name, base);
@@ -464,7 +472,6 @@ static int i2c_xilinx_axi_wait_tx_done(const struct device *dev)
 			LOG_ERR("Arbitration lost on TX");
 			return -EAGAIN;
 		}
-		LOG_ERR("TX received NAK");
 		return -ENXIO;
 	}
 	return 0;
@@ -494,15 +501,22 @@ static int i2c_xilinx_axi_write(const struct device *dev, const struct i2c_msg *
 	uint32_t bytes_left = msg->len;
 	uint32_t cr = CR_EN | CR_TX;
 	uint32_t fifo_space = FIFO_SIZE - 1; /* account for address being written */
+	uint32_t addr_word = (addr << 1) | TX_FIFO_START;
+	const bool is_probe = (msg->len == 0U) && ((msg->flags & I2C_MSG_STOP) != 0U);
 
 	if (msg->flags & I2C_MSG_RESTART) {
 		cr |= CR_MSMS | CR_RSTA;
 	}
 
+	/* With no data bytes, the address byte carries the stop */
+	if (is_probe) {
+		addr_word |= TX_FIFO_STOP;
+	}
+
 	i2c_xilinx_axi_clear_interrupt(dev, ISR_TX_ERR_TARGET_COMP | ISR_ARB_LOST);
 
 	sys_write32(cr, base + REG_CR);
-	sys_write32((addr << 1) | TX_FIFO_START, base + REG_TX_FIFO);
+	sys_write32(addr_word, base + REG_TX_FIFO);
 
 	/* TX FIFO empty detection is somewhat fragile because the status register
 	 * TX_FIFO_EMPTY bit can be set prior to the transaction actually being
@@ -513,7 +527,7 @@ static int i2c_xilinx_axi_write(const struct device *dev, const struct i2c_msg *
 	 * while the TX FIFO is being filled up to try to avoid this.
 	 */
 
-	while (bytes_left) {
+	do {
 		uint32_t bytes_to_send = bytes_left;
 		const k_spinlock_key_t key = k_spin_lock(&data->lock);
 		int ret;
@@ -535,17 +549,26 @@ static int i2c_xilinx_axi_write(const struct device *dev, const struct i2c_msg *
 		k_spin_unlock(&data->lock, key);
 
 		ret = i2c_xilinx_axi_wait_tx_done(dev);
+		if (ret == -ENXIO) {
+			if (is_probe) {
+				LOG_DBG("TX received NAK");
+			} else {
+				LOG_ERR("TX received NAK");
+			}
+		}
 		if (ret) {
 			return ret;
 		}
 		fifo_space = FIFO_SIZE;
-	}
+	} while (bytes_left > 0U);
 	return 0;
 }
 
 static int i2c_xilinx_axi_transfer(const struct device *dev, struct i2c_msg *msgs, uint8_t num_msgs,
 				   uint16_t addr)
 {
+	DEVICE_DT_ASSUME_ANY(dev, xlnx_xps_iic_2_1, xlnx_xps_iic_2_00_a);
+
 	const struct i2c_xilinx_axi_config *config = dev->config;
 	struct i2c_xilinx_axi_data *data = dev->data;
 	int ret;
@@ -608,6 +631,8 @@ out_unlock:
 
 static int i2c_xilinx_axi_init(const struct device *dev)
 {
+	DEVICE_DT_ASSUME_ANY(dev, xlnx_xps_iic_2_1, xlnx_xps_iic_2_00_a);
+
 	DEVICE_MMIO_MAP(dev, K_MEM_CACHE_NONE);
 	const struct i2c_xilinx_axi_config *config = dev->config;
 	struct i2c_xilinx_axi_data *data = dev->data;

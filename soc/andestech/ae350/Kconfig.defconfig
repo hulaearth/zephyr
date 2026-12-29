@@ -24,10 +24,6 @@ config MP_MAX_NUM_CPUS
 config SYS_CLOCK_HW_CYCLES_PER_SEC
 	default $(dt_node_int_prop_int,/clocks/clk_sys,clock-frequency)
 
-config RISCV_GENERIC_TOOLCHAIN
-	default y if "$(ZEPHYR_TOOLCHAIN_VARIANT)" = "zephyr"
-	default n
-
 config RISCV_SOC_INTERRUPT_INIT
 	default y
 
@@ -76,5 +72,28 @@ endchoice
 
 configdefault L2C_INCLUSIVE_POLICY
 	default y if CPU_ANDES_A45 || CPU_ANDES_AX45 || CPU_ANDES_AX65
+
+if SMP
+
+choice RISCV_SMP_IPI_IMPL
+	default RISCV_SMP_IPI_CUSTOM
+endchoice
+
+configdefault RISCV_CUSTOM_ANDES_PLIC_IPI
+	default y
+
+configdefault RISCV_CUSTOM_ANDES_MORE_SPIN_RELAX_NOPS
+	default y if MP_MAX_NUM_CPUS > 2
+
+configdefault RISCV_CUSTOM_ANDES_NUM_SPIN_RELAX_NOPS
+	default 128 if MP_MAX_NUM_CPUS = 2
+	default 192 if MP_MAX_NUM_CPUS = 3
+	default 256 if MP_MAX_NUM_CPUS = 4
+	default 320 if MP_MAX_NUM_CPUS = 5
+	default 384 if MP_MAX_NUM_CPUS = 6
+	default 448 if MP_MAX_NUM_CPUS = 7
+	default 512
+
+endif # SMP
 
 endif # SOC_SERIES_AE350

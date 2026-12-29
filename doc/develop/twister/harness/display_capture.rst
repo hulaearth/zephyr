@@ -24,6 +24,9 @@ The display capture harness requires:
 - PC host with camera connection for capturing display output
 - DUT connected to the same PC for flashing and serial console access
 
+Test scenarios using this harness require the ``fixture_display_capture`` fixture, which should be
+listed in the hardware map only for DUTs with such a setup.
+
 Configuration
 =============
 
@@ -127,7 +130,7 @@ signature analysis options. A typical configuration is shown below:
   - ``gradient_hist_weight`` - The weight for the gradient histogram method (optional float, defaults to 0.1)
   - ``edge_ratio_weight`` - The weight for the edge ratio method (optional float, defaults to 0.1)
 
-The configuration file path is specified in the test's ``testcase.yaml`` via the
+The configuration file path is specified in the test's ``tests.yaml`` via the
 ``display_capture_config`` harness configuration option using the :envvar:`DISPLAY_TEST_DIR`
 environment variable:
 
@@ -136,7 +139,7 @@ environment variable:
     harness: display_capture
     harness_config:
       pytest_dut_scope: session
-      fixture: fixture_display
+      fixture: fixture_display_capture
       display_capture_config: "${DISPLAY_TEST_DIR}/display_config.yaml"
 
 Workflow
@@ -179,7 +182,7 @@ the configured ``threshold``, the test passes.
 
 .. note::
 
-   - The test name in the DUT's ``testcase.yaml`` must match the ``name`` field in the fingerprint's
+   - The test name in the DUT's ``tests.yaml`` must match the ``name`` field in the fingerprint's
      metadata configuration.
    - Multiple fingerprints can be stored in one directory for comprehensive validation, though this
      increases comparison time.

@@ -92,3 +92,17 @@ tests:
       - nrf7120dk/nrf7120e/cpuapp
     extra_args:
       - hello_world_SNIPPET=nordic-flpr
+  sample.sysbuild.hello_world.rp2350:
+    platform_allow:
+      - rpi_pico2/rp2350a/m33_0
+    integration_platforms:
+      - rpi_pico2/rp2350a/m33_0
+    extra_args:
+      - hello_world_SNIPPET=rp2xxx-cpu1
+  sample.sysbuild.hello_world.rp2350_xip:
+    platform_allow:
+      - rpi_pico2/rp2350a/m33_0
+    integration_platforms:
+      - rpi_pico2/rp2350a/m33_0
+    extra_args:
+      - SNIPPET=rp2xxx-cpu1-xip

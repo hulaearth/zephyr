@@ -37,7 +37,7 @@
 			};
 		};
 
-		cpu@1 {
+		cpu1: cpu@1 {
 			compatible = "arm,cortex-m33";
 			reg = <1>;
 		};
@@ -116,6 +116,11 @@
 	pinctrl: pinctrl {
 		compatible = "nxp,port-pinctrl";
 		status = "okay";
+	};
+
+	temp0: temp0 {
+		compatible = "nxp,lpadc-temp40";
+		status = "disabled";
 	};
 };
 
@@ -634,6 +639,8 @@
 		clocks = <&syscon MCUX_SCTIMER_CLK>;
 		prescaler = <1>;
 		#pwm-cells = <3>;
+		power-domains = <&core_domain>;
+		zephyr,disabling-power-states = <&deepsleep &powerdown &deeppowerdown>;
 		status = "disabled";
 	};
 
@@ -1220,6 +1227,7 @@
 		interrupt-names = "common";
 		clocks = <&syscon MCUX_FLEXCAN0_CLK>;
 		number-of-mb = <32>;
+		timing-registers = "encbt";
 		status = "disabled";
 	};
 
@@ -1230,6 +1238,14 @@
 		interrupt-names = "usbfs0";
 		num-bidir-endpoints = <16>;
 		no-voltage-regulator;
+		status = "disabled";
+	};
+
+	usb0_uhc: usbh@dd000 {
+		compatible = "nxp,uhc-khci";
+		reg = <0xdd000 0x1000>;
+		interrupts = <50 1>;
+		interrupt-names = "usbfs0";
 		status = "disabled";
 	};
 
@@ -1300,8 +1316,16 @@
 		compatible = "nxp,ehci";
 		reg = <0x10b000 0x1000>;
 		interrupts = <67 0>;
-		interrupt-names = "usb_otg";
+		interrupt-names = "usbhs1";
 		num-bidir-endpoints = <8>;
+		status = "disabled";
+	};
+
+	usb1_uhc: usbh@10b000 {
+		compatible = "nxp,uhc-ehci";
+		reg = <0x10b000 0x1000>;
+		interrupts = <67 0>;
+		interrupt-names = "usbhs1";
 		status = "disabled";
 	};
 
@@ -1439,7 +1463,11 @@
 		regulator-name = "mcxn54x-vref";
 		regulator-min-microvolt = <1000000>;
 		regulator-max-microvolt = <2100000>;
+		clocks = <&syscon MCUX_VREF_CLK>;
 		power-domains = <&core_domain>;
+		nxp,spc = <&spc>;
+		/* Low-power analog retention is not configured; DPD also resets registers. */
+		zephyr,disabling-power-states = <&deepsleep &powerdown &deeppowerdown>;
 		#nxp,reference-cells = <1>;
 		nxp,current-compensation-en;
 		nxp,internal-voltage-regulator-en;

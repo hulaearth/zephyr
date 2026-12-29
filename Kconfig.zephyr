@@ -336,6 +336,11 @@ config LINKER_USE_RELAX
 	  Disabling it can reduce performance, as the linker is no longer able to substiture long /
 	  in-effective jump calls to shorter / more effective instructions.
 
+config LINKER_LLD
+	bool
+	help
+	  Hidden symbol selected by toolchains when the LLVM lld or a LLVM lld based linker is used.
+
 endmenu # "Linker Sections"
 
 config LINKER_ITERABLE_SUBALIGN
@@ -404,6 +409,16 @@ config TOOLCHAIN_SUPPORTS_GNU_EXTENSIONS
 	default y if "$(ZEPHYR_TOOLCHAIN_VARIANT)" = "zephyr"
 	help
 	  Hidden option to signal that toolchain supports GNU Extensions.
+
+config TOOLCHAIN_SUPPORTS_LLEXT_ET_DYN
+	bool
+	default y if "$(ZEPHYR_TOOLCHAIN_SUPPORTS_LLEXT_ET_DYN)" = "y"
+	default y if "$(ZEPHYR_TOOLCHAIN_VARIANT)" = "zephyr" && !RISCV
+	default y if "$(ZEPHYR_TOOLCHAIN_VARIANT)" = "zephyr" && RISCV && "$(TOOLCHAIN_HAS_LLEXT_LLD)" = "y"
+	help
+	  Hidden option to signal that the toolchain can produce LLEXT ELF ET_DYN
+	  images for the target architecture. Toolchain ports set
+	  ZEPHYR_TOOLCHAIN_SUPPORTS_LLEXT_ET_DYN to "y" to enable it.
 
 config GNU_C_EXTENSIONS
 	bool "GNU C Extensions"

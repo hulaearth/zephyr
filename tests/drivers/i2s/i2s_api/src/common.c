@@ -204,13 +204,20 @@ int configure_stream(const struct device *dev_i2s, enum i2s_dir dir)
 		i2s_cfg.options = I2S_OPT_FRAME_CLK_CONTROLLER
 				| I2S_OPT_BIT_CLK_CONTROLLER;
 	} else if (dir == I2S_DIR_RX) {
-		/* Configure the Receive port as Target */
-		i2s_cfg.options = I2S_OPT_FRAME_CLK_TARGET
-				| I2S_OPT_BIT_CLK_TARGET;
+		if (IS_ENABLED(CONFIG_TEST_I2S_RX_CLK_CONTROLLER)) {
+			i2s_cfg.options = I2S_OPT_FRAME_CLK_CONTROLLER
+					| I2S_OPT_BIT_CLK_CONTROLLER;
+		} else {
+			/* Configure the Receive port as Target */
+			i2s_cfg.options = I2S_OPT_FRAME_CLK_TARGET
+					| I2S_OPT_BIT_CLK_TARGET;
+		}
 	} else { /* dir == I2S_DIR_BOTH */
 		i2s_cfg.options = I2S_OPT_FRAME_CLK_CONTROLLER
 				| I2S_OPT_BIT_CLK_CONTROLLER;
 	}
+
+	i2s_cfg.options |= I2S_TEST_CLK_OPTS_EXTRA;
 
 	if (!IS_ENABLED(CONFIG_I2S_TEST_USE_GPIO_LOOPBACK)) {
 		i2s_cfg.options |= I2S_OPT_LOOPBACK;
@@ -237,4 +244,35 @@ int configure_stream(const struct device *dev_i2s, enum i2s_dir dir)
 	}
 
 	return TC_PASS;
+}
+
+int i2s_check_state(const struct device *dev_i2s, enum i2s_dir dir, enum i2s_state expected_state,
+		    k_timeout_t timeout)
+{
+	k_timepoint_t end = sys_timepoint_calc(timeout);
+	enum i2s_state state;
+
+	do {
+		state = i2s_get_state(dev_i2s, dir);
+
+		if (state == expected_state) {
+			return TC_PASS;
+		}
+
+		if ((state == I2S_STATE_UNKNOWN) && !I2S_TEST_STATE_REQUIRED) {
+			TC_PRINT("State check skipped: driver does not report state for dir %d\n",
+				 dir);
+			return TC_PASS;
+		}
+
+		if (state != I2S_STATE_STOPPING) {
+			break;
+		}
+
+		k_sleep(K_MSEC(1));
+	} while (!sys_timepoint_expired(end));
+
+	TC_PRINT("Unexpected state for dir %d: got %d, expected %d\n", dir, state, expected_state);
+
+	return -TC_FAIL;
 }

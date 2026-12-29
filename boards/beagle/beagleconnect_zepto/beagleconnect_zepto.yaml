@@ -14,6 +14,7 @@ ram: 16
 flash: 128
 vendor: beagle
 supported:
+  - i2c
   - hwinfo
   - entropy
   - pinctrl
@@ -23,3 +24,6 @@ supported:
   - gpio
   - rtc
   - adc
+  - spi
+  - pwm
+  - crc

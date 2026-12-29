@@ -26,6 +26,7 @@
 #include "common/bt_str.h"
 #include "classic/br.h"
 #include "hci_core.h"
+#include "id.h"
 #include "settings.h"
 #include "sys/types.h"
 
@@ -334,7 +335,7 @@ static int commit_settings(void)
 	 * advertising / scan-response path; for BR/EDR we must
 	 * issue the HCI Write Local Name command explicitly.
 	 */
-	if (IS_ENABLED(CONFIG_BT_CLASSIC)) {
+	if (IS_ENABLED(CONFIG_BT_CLASSIC) && BT_FEAT_BREDR(bt_dev.features)) {
 		err = bt_br_write_local_name(bt_dev.name);
 		if (err != 0) {
 			LOG_ERR("Unable to set BR/EDR local name (err %d)", err);
@@ -342,6 +343,33 @@ static int commit_settings(void)
 		}
 	}
 #endif
+
+#if defined(CONFIG_BT_PRIVACY)
+	if (!atomic_test_bit(bt_dev.flags, BT_DEV_PRESET_ID)) {
+		const uint8_t zero_irk[BT_IRK_SIZE] = {0};
+		bool store_irk = false;
+
+		/* Identities saved without privacy may have no IRK. */
+		for (uint8_t id = 0U; id < bt_dev.id_count; id++) {
+			if (bt_addr_le_eq(&bt_dev.id_addr[id], BT_ADDR_LE_ANY) ||
+			    !util_memeq(bt_dev.irk[id], zero_irk, sizeof(zero_irk))) {
+				continue;
+			}
+
+			err = bt_gen_irk(id);
+			if (err != 0) {
+				LOG_ERR("Unable to generate IRK for identity %u (err %d)", id, err);
+				goto finalize;
+			}
+			store_irk = true;
+		}
+
+		if (store_irk) {
+			(void)bt_settings_store_irk();
+		}
+	}
+#endif /* CONFIG_BT_PRIVACY */
+
 	if (!bt_dev.id_count) {
 		err = bt_setup_public_id_addr();
 		if (err) {

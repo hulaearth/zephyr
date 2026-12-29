@@ -76,6 +76,9 @@ enum rt_rtl8211f_timing_role {
 #define PHY_RT_RTL8211F_INSR_REG                    (0x1DU)
 
 #define PHY_RT_RTL8211F_RESET_HOLD_TIME_MS 10
+#define PHY_RT_RTL8211F_RESET_DEASSERT_TIMEOUT_MS 80
+
+#define ANY_RESET_GPIO DT_ANY_INST_HAS_PROP_STATUS_OKAY(reset_gpios)
 
 enum rt_rtl8211f_rgmii_delay {
 	RT_RTL8211F_RGMII_DELAY_NONE,
@@ -91,7 +94,7 @@ struct rt_rtl8211f_config {
 	enum rt_rtl8211f_rgmii_delay rgmii_delay;
 	enum rt_rtl8211f_timing_role timing_role;
 
-#if DT_ANY_INST_HAS_PROP_STATUS_OKAY(reset_gpios)
+#if ANY_RESET_GPIO
 	const struct gpio_dt_spec reset_gpio;
 #endif
 #if DT_ANY_INST_HAS_PROP_STATUS_OKAY(int_gpios)
@@ -114,6 +117,8 @@ struct rt_rtl8211f_data {
 static int phy_rt_rtl8211f_read(const struct device *dev,
 				uint16_t reg_addr, uint32_t *data)
 {
+	DEVICE_DT_INST_ASSUME_ANY(dev);
+
 	const struct rt_rtl8211f_config *config = dev->config;
 	int ret;
 
@@ -132,6 +137,8 @@ static int phy_rt_rtl8211f_read(const struct device *dev,
 static int phy_rt_rtl8211f_write(const struct device *dev,
 				uint16_t reg_addr, uint32_t data)
 {
+	DEVICE_DT_INST_ASSUME_ANY(dev);
+
 	const struct rt_rtl8211f_config *config = dev->config;
 	int ret;
 
@@ -149,10 +156,10 @@ static int phy_rt_rtl8211f_reset(const struct device *dev)
 	uint32_t reg_val;
 	int ret;
 
-#if DT_ANY_INST_HAS_PROP_STATUS_OKAY(reset_gpios)
+#if ANY_RESET_GPIO
 	if (config->reset_gpio.port) {
 		/* Start reset */
-		ret = gpio_pin_set_dt(&config->reset_gpio, 0);
+		ret = gpio_pin_set_dt(&config->reset_gpio, 1);
 		if (ret) {
 			return ret;
 		}
@@ -161,17 +168,17 @@ static int phy_rt_rtl8211f_reset(const struct device *dev)
 		k_busy_wait(USEC_PER_MSEC * PHY_RT_RTL8211F_RESET_HOLD_TIME_MS);
 
 		/* Reset over */
-		ret = gpio_pin_set_dt(&config->reset_gpio, 1);
+		ret = gpio_pin_set_dt(&config->reset_gpio, 0);
 		if (ret) {
 			return ret;
 		}
 
-		/* Wait another 30 ms (circuits settling time) before accessing registers */
-		k_busy_wait(USEC_PER_MSEC * 30);
+		/* Wait for circuits settling time before accessing registers */
+		k_msleep(PHY_RT_RTL8211F_RESET_DEASSERT_TIMEOUT_MS);
 
 		goto finalize_reset;
 	}
-#endif /* DT_ANY_INST_HAS_PROP_STATUS_OKAY(reset_gpios) */
+#endif /* ANY_RESET_GPIO */
 
 	/* Reset PHY using register */
 	ret = phy_rt_rtl8211f_write(dev, MII_BMCR, MII_BMCR_RESET);
@@ -293,6 +300,8 @@ static int phy_rt_rtl8211f_restart_autonegotiation(const struct device *dev)
 static int phy_rt_rtl8211f_get_link(const struct device *dev,
 					struct phy_link_state *state)
 {
+	DEVICE_DT_INST_ASSUME_ANY(dev);
+
 	const struct rt_rtl8211f_config *config = dev->config;
 	struct rt_rtl8211f_data *data = dev->data;
 	int ret;
@@ -370,6 +379,8 @@ result:
 static int phy_rt_rtl8211f_cfg_link(const struct device *dev, enum phy_link_speed speeds,
 				    enum phy_cfg_link_flag flags)
 {
+	DEVICE_DT_INST_ASSUME_ANY(dev);
+
 	const struct rt_rtl8211f_config *config = dev->config;
 	struct rt_rtl8211f_data *data = dev->data;
 	int ret;
@@ -476,6 +487,8 @@ done:
 static int phy_rt_rtl8211f_link_cb_set(const struct device *dev,
 					phy_callback_t cb, void *user_data)
 {
+	DEVICE_DT_INST_ASSUME_ANY(dev);
+
 	struct rt_rtl8211f_data *data = dev->data;
 
 	data->cb = cb;
@@ -535,6 +548,9 @@ static void phy_rt_rtl8211f_monitor_work_handler(struct k_work *work)
 	struct rt_rtl8211f_data *data =
 		CONTAINER_OF(dwork, struct rt_rtl8211f_data, phy_monitor_work);
 	const struct device *dev = data->dev;
+
+	DEVICE_DT_INST_ASSUME_ANY(dev);
+
 #if DT_ANY_INST_HAS_PROP_STATUS_OKAY(int_gpios)
 	const struct rt_rtl8211f_config *config = dev->config;
 #endif /* DT_ANY_INST_HAS_PROP_STATUS_OKAY(int_gpios) */
@@ -570,6 +586,8 @@ static void phy_rt_rtl8211f_monitor_work_handler(struct k_work *work)
 
 static int phy_rt_rtl8211f_init(const struct device *dev)
 {
+	DEVICE_DT_INST_ASSUME_ANY(dev);
+
 	const struct rt_rtl8211f_config *config = dev->config;
 	struct rt_rtl8211f_data *data = dev->data;
 #if DT_ANY_INST_HAS_PROP_STATUS_OKAY(int_gpios)
@@ -584,15 +602,15 @@ static int phy_rt_rtl8211f_init(const struct device *dev)
 		return ret;
 	}
 
-#if DT_ANY_INST_HAS_PROP_STATUS_OKAY(reset_gpios)
+#if ANY_RESET_GPIO
 	/* Configure reset pin */
 	if (config->reset_gpio.port) {
-		ret = gpio_pin_configure_dt(&config->reset_gpio, GPIO_OUTPUT_ACTIVE);
+		ret = gpio_pin_configure_dt(&config->reset_gpio, GPIO_OUTPUT_INACTIVE);
 		if (ret) {
 			return ret;
 		}
 	}
-#endif /* DT_ANY_INST_HAS_PROP_STATUS_OKAY(reset_gpios) */
+#endif /* ANY_RESET_GPIO */
 
 	/* Reset PHY */
 	ret = phy_rt_rtl8211f_reset(dev);
@@ -708,12 +726,12 @@ static DEVICE_API(ethphy, rt_rtl8211f_phy_api) = {
 	.write = phy_rt_rtl8211f_write,
 };
 
-#if DT_ANY_INST_HAS_PROP_STATUS_OKAY(reset_gpios)
-#define RESET_GPIO(n) \
-		.reset_gpio = GPIO_DT_SPEC_INST_GET_OR(n, reset_gpios, {0}),
+#if ANY_RESET_GPIO
+#define RESET_GPIO(n)                                                                              \
+	.reset_gpio = GPIO_DT_SPEC_INST_GET_OR(n, reset_gpios, {0}),
 #else
 #define RESET_GPIO(n)
-#endif /* DT_ANY_INST_HAS_PROP_STATUS_OKAY(reset_gpios) */
+#endif /* ANY_RESET_GPIO */
 
 #if DT_ANY_INST_HAS_PROP_STATUS_OKAY(int_gpios)
 #define INTERRUPT_GPIO(n) \
@@ -736,7 +754,7 @@ static DEVICE_API(ethphy, rt_rtl8211f_phy_api) = {
 										\
 	static struct rt_rtl8211f_data rt_rtl8211f_##n##_data;			\
 										\
-	DEVICE_DT_INST_DEFINE(n, &phy_rt_rtl8211f_init, NULL,			\
+	DEVICE_DT_INST_DEFINE(n, phy_rt_rtl8211f_init, NULL,			\
 			&rt_rtl8211f_##n##_data, &rt_rtl8211f_##n##_config,	\
 			POST_KERNEL, CONFIG_PHY_INIT_PRIORITY,			\
 			&rt_rtl8211f_phy_api);
