@@ -49,6 +49,34 @@ BUILD_ASSERT(sizeof(net_socklen_t) == sizeof(uint32_t),
 
 const struct socket_op_vtable sock_fd_op_vtable;
 
+/* Guards the receive queue of a socket that has no lock of its own, which is
+ * the case for a connection until accept() returns it. Only held to work on
+ * the queue and to set the lock of the socket, never while waiting.
+ */
+static K_MUTEX_DEFINE(zsock_no_fd_lock);
+
+static struct k_mutex *zsock_recv_lock_get(struct net_context *ctx)
+{
+	return ctx->cond.lock != NULL ? ctx->cond.lock : &zsock_no_fd_lock;
+}
+
+/* Lock the receive queue against the receive callback, or from it */
+static struct k_mutex *zsock_recv_lock(struct net_context *ctx)
+{
+	struct k_mutex *lock = zsock_recv_lock_get(ctx);
+
+	(void)k_mutex_lock(lock, K_FOREVER);
+
+	/* The socket may have got its own lock in the meantime */
+	while (lock != zsock_recv_lock_get(ctx)) {
+		(void)k_mutex_unlock(lock);
+		lock = zsock_recv_lock_get(ctx);
+		(void)k_mutex_lock(lock, K_FOREVER);
+	}
+
+	return lock;
+}
+
 static void zsock_received_cb(struct net_context *ctx,
 			      struct net_pkt *pkt,
 			      union net_ip_header *ip_hdr,
@@ -92,29 +120,68 @@ static k_timeout_t zsock_get_rcvtimeo(const struct net_context *ctx)
 #endif
 }
 
-static void zsock_flush_queue(struct net_context *ctx)
+/* Release the packets in the receive queue of a socket */
+static void zsock_flush_recv_q(struct net_context *ctx)
 {
-	bool is_listen = net_context_get_state(ctx) == NET_CONTEXT_LISTENING;
-	void *p;
+	struct k_mutex *lock;
+	struct net_pkt *pkt;
 
-	/* recv_q and accept_q are shared via a union */
-	while ((p = k_fifo_get(&ctx->recv_q, K_NO_WAIT)) != NULL) {
-		if (is_listen) {
-			NET_DBG("discarding ctx %p", p);
+	/* The receive callback works on the queued packets */
+	lock = zsock_recv_lock(ctx);
 
-			/* Note that we must release all the packets we
-			 * might have received to the accepted socket.
-			 */
-			zsock_flush_queue(p);
-			net_context_put(p);
-		} else {
-			NET_DBG("discarding pkt %p", p);
-			net_pkt_unref(p);
-		}
+	for (pkt = k_fifo_get(&ctx->recv_q, K_NO_WAIT); pkt != NULL;
+	     pkt = k_fifo_get(&ctx->recv_q, K_NO_WAIT)) {
+		NET_DBG("discarding pkt %p", pkt);
+		net_pkt_unref(pkt);
 	}
+
+	(void)k_mutex_unlock(lock);
 
 	/* Some threads might be waiting on recv, cancel the wait */
 	k_fifo_cancel_wait(&ctx->recv_q);
+
+	/* Wake reader if it was sleeping */
+	(void)k_condvar_signal(&ctx->cond.recv);
+}
+
+/* Release a connection that accept() has not returned */
+static void zsock_discard_conn(struct net_context *ctx)
+{
+	struct k_mutex *lock;
+
+	(void)net_context_recv(ctx, NULL, K_NO_WAIT, NULL);
+
+	/* A receive callback that is already on its way drops its packet */
+	lock = zsock_recv_lock(ctx);
+	sock_set_eof(ctx);
+	(void)k_mutex_unlock(lock);
+
+	zsock_flush_recv_q(ctx);
+	(void)net_context_put(ctx);
+}
+
+static void zsock_flush_queue(struct net_context *ctx)
+{
+	struct net_context *child;
+
+	if (net_context_get_state(ctx) != NET_CONTEXT_LISTENING) {
+		zsock_flush_recv_q(ctx);
+		return;
+	}
+
+	/* recv_q and accept_q are shared via a union */
+	for (child = k_fifo_get(&ctx->accept_q, K_NO_WAIT); child != NULL;
+	     child = k_fifo_get(&ctx->accept_q, K_NO_WAIT)) {
+		NET_DBG("discarding ctx %p", child);
+
+		/* Note that we must release all the packets we
+		 * might have received to the accepted socket.
+		 */
+		zsock_discard_conn(child);
+	}
+
+	/* Some threads might be waiting on accept, cancel the wait */
+	k_fifo_cancel_wait(&ctx->accept_q);
 
 	/* Wake reader if it was sleeping */
 	(void)k_condvar_signal(&ctx->cond.recv);
@@ -201,6 +268,13 @@ int zsock_close_ctx(struct net_context *ctx, int sock)
 
 	sock_set_error(ctx, EINTR);
 
+	if (net_context_get_state(ctx) != NET_CONTEXT_LISTENING) {
+		/* A receive callback that is already on its way drops its
+		 * packet, as nothing reads or flushes the queue any more.
+		 */
+		sock_set_eof(ctx);
+	}
+
 	zsock_flush_queue(ctx);
 
 	ret = net_context_put(ctx);
@@ -227,11 +301,13 @@ static void zsock_accepted_cb(struct net_context *new_ctx,
 	NET_DBG("parent=%p, ctx=%p, st=%d", parent, new_ctx, status);
 
 	if (status == 0) {
+		/* The callback uses these as soon as it is installed */
+		k_fifo_init(&new_ctx->recv_q);
+		k_condvar_init(&new_ctx->cond.recv);
+
 		/* This just installs a callback, so cannot fail. */
 		(void)net_context_recv(new_ctx, zsock_received_cb, K_NO_WAIT,
 				       NULL);
-		k_fifo_init(&new_ctx->recv_q);
-		k_condvar_init(&new_ctx->cond.recv);
 
 		k_fifo_put(&parent->accept_q, new_ctx);
 
@@ -253,6 +329,109 @@ static void zsock_accepted_cb(struct net_context *new_ctx,
 	}
 }
 
+/* Buffers a queued packet has to hold for the receive queue to use the RX
+ * packets no faster than the RX buffers.
+ */
+#define STREAM_MERGE_BUF_COUNT DIV_ROUND_UP(CONFIG_NET_BUF_RX_COUNT, CONFIG_NET_PKT_RX_COUNT)
+
+/* Give a buffer its whole data area back: the packet allocator shrinks the
+ * size of a fixed size buffer to what was asked for.
+ */
+static void zsock_stream_buf_unshrink(struct net_buf *buf)
+{
+	size_t max_size = net_buf_pool_get(buf->pool_id)->alloc->max_alloc_size;
+
+	if ((buf->flags & NET_BUF_EXTERNAL_DATA) == 0U && max_size > buf->size) {
+		buf->size = max_size;
+	}
+}
+
+/* Move the payload of a TCP segment of a few buffers into the last packet of
+ * the receive queue, so that segments the application does not read take
+ * buffers by the amount of data, and not a packet each.
+ * Returns true if the packet was consumed.
+ */
+static bool zsock_stream_merge(struct net_context *ctx, struct net_pkt *pkt)
+{
+	struct net_buf *buf = pkt->cursor.buf;
+	struct net_pkt *tail;
+	struct net_buf *last;
+	struct net_buf *frag;
+	size_t tail_count = 1U;
+	size_t seg_count = 0U;
+	size_t hdr_len;
+	size_t len = 0U;
+
+	/* Larger segments use their buffers well enough, leave them alone */
+	for (frag = buf; frag != NULL; frag = frag->frags) {
+		seg_count++;
+		if (seg_count > STREAM_MERGE_BUF_COUNT || frag->ref != 1U) {
+			return false;
+		}
+
+		len += frag->len;
+	}
+
+	if (buf == NULL) {
+		return false;
+	}
+
+	hdr_len = pkt->cursor.pos - buf->data;
+	len -= hdr_len;
+	if (len == 0U) {
+		return false;
+	}
+
+	tail = k_fifo_peek_tail(&ctx->recv_q);
+	if (tail == NULL || net_pkt_eof(tail) || tail->buffer == NULL) {
+		return false;
+	}
+
+	for (last = tail->buffer; last->frags != NULL; last = last->frags) {
+		tail_count++;
+	}
+
+	if (last->ref != 1U) {
+		return false;
+	}
+
+	zsock_stream_buf_unshrink(last);
+
+	if (len <= net_buf_tailroom(last)) {
+		net_buf_add_mem(last, pkt->cursor.pos, buf->len - hdr_len);
+
+		for (frag = buf->frags; frag != NULL; frag = frag->frags) {
+			net_buf_add_mem(last, frag->data, frag->len);
+		}
+	} else if (tail_count + seg_count <= STREAM_MERGE_BUF_COUNT) {
+		/* Buffers that hold nothing but headers */
+		while (pkt->buffer != buf) {
+			(void)net_pkt_frag_del(pkt, NULL, pkt->buffer);
+		}
+
+		net_buf_pull(buf, hdr_len);
+
+		/* Let the following segments use the room of the headers */
+		if (seg_count == 1U) {
+			zsock_stream_buf_unshrink(buf);
+
+			if (len < buf->size / 2U) {
+				memmove(buf->__buf, buf->data, len);
+				buf->data = buf->__buf;
+			}
+		}
+
+		pkt->buffer = NULL;
+		net_buf_frag_insert(last, buf);
+	} else {
+		return false;
+	}
+
+	net_pkt_unref(pkt);
+
+	return true;
+}
+
 static void zsock_received_cb(struct net_context *ctx,
 			      struct net_pkt *pkt,
 			      union net_ip_header *ip_hdr,
@@ -260,6 +439,8 @@ static void zsock_received_cb(struct net_context *ctx,
 			      int status,
 			      void *user_data)
 {
+	struct k_mutex *lock;
+
 	if (sock_is_eof(ctx)) {
 		/* If receiving is not desired and socket is shutdown,
 		 * ignore all incoming data.
@@ -270,8 +451,16 @@ static void zsock_received_cb(struct net_context *ctx,
 		return;
 	}
 
-	if (ctx->cond.lock) {
-		(void)k_mutex_lock(ctx->cond.lock, K_FOREVER);
+	lock = zsock_recv_lock(ctx);
+
+	if (!net_context_is_used(ctx) || (pkt != NULL && sock_is_eof(ctx))) {
+		/* The socket was closed or shut down for reading while this
+		 * waited for the lock, after the queue was flushed.
+		 */
+		NET_DBG("%sctx=%p, pkt=%p, st=%d, user_data=%p",
+			"DROP: ", ctx, pkt, status, user_data);
+		net_pkt_unref(pkt);
+		goto unlock;
 	}
 
 	NET_DBG("%sctx=%p, pkt=%p, st=%d, user_data=%p", "", ctx, pkt, status,
@@ -304,6 +493,12 @@ static void zsock_received_cb(struct net_context *ctx,
 	/* Normal packet */
 	net_pkt_set_eof(pkt, false);
 
+	if (net_context_get_type(ctx) == NET_SOCK_STREAM) {
+		if (zsock_stream_merge(ctx, pkt)) {
+			goto unlock;
+		}
+	}
+
 	net_pkt_set_rx_stats_tick(pkt, k_cycle_get_32());
 
 	k_fifo_put(&ctx->recv_q, pkt);
@@ -312,9 +507,7 @@ unlock:
 	/* Wake reader if it was sleeping */
 	(void)k_condvar_signal(&ctx->cond.recv);
 
-	if (ctx->cond.lock) {
-		(void)k_mutex_unlock(ctx->cond.lock);
-	}
+	(void)k_mutex_unlock(lock);
 }
 
 int zsock_shutdown_ctx(struct net_context *ctx, int how)
@@ -580,8 +773,7 @@ int zsock_accept_ctx(struct net_context *parent, struct net_sockaddr *addr,
 
 	fd = zvfs_reserve_fd();
 	if (fd < 0) {
-		zsock_flush_queue(ctx);
-		net_context_put(ctx);
+		zsock_discard_conn(ctx);
 		return -1;
 	}
 
@@ -589,8 +781,7 @@ int zsock_accept_ctx(struct net_context *parent, struct net_sockaddr *addr,
 	if (ret < 0) {
 		zvfs_free_fd(fd);
 		errno = -ret;
-		zsock_flush_queue(ctx);
-		net_context_put(ctx);
+		zsock_discard_conn(ctx);
 		return -1;
 	}
 
@@ -681,6 +872,20 @@ out:
 	return -1;
 }
 
+/* Register the callback before sending in order to receive the response
+ * from the peer. Once registered, a context with a connection handler
+ * needs no update.
+ */
+static int sock_register_recv(struct net_context *ctx)
+{
+	if (sock_is_eof(ctx) ||
+	    (ctx->recv_cb == zsock_received_cb && ctx->conn_handler != NULL)) {
+		return 0;
+	}
+
+	return net_context_recv(ctx, zsock_received_cb, K_NO_WAIT, ctx->user_data);
+}
+
 ssize_t zsock_sendto_ctx(struct net_context *ctx, const void *buf, size_t len,
 			 int flags,
 			 const struct net_sockaddr *dest_addr, net_socklen_t addrlen)
@@ -699,18 +904,10 @@ ssize_t zsock_sendto_ctx(struct net_context *ctx, const void *buf, size_t len,
 	}
 	end = sys_timepoint_calc(timeout);
 
-	/* Register the callback before sending in order to receive the response
-	 * from the peer. Once registered, a context with a connection handler
-	 * needs no update.
-	 */
-	if (!sock_is_eof(ctx) &&
-	    (ctx->recv_cb != zsock_received_cb || ctx->conn_handler == NULL)) {
-		status = net_context_recv(ctx, zsock_received_cb,
-					  K_NO_WAIT, ctx->user_data);
-		if (status < 0) {
-			errno = -status;
-			return -1;
-		}
+	status = sock_register_recv(ctx);
+	if (status < 0) {
+		errno = -status;
+		return -1;
 	}
 
 	while (1) {
@@ -759,6 +956,12 @@ ssize_t zsock_sendmsg_ctx(struct net_context *ctx, const struct net_msghdr *msg,
 	}
 	end = sys_timepoint_calc(timeout);
 
+	status = sock_register_recv(ctx);
+	if (status < 0) {
+		errno = -status;
+		return -1;
+	}
+
 	while (1) {
 		status = net_context_sendmsg(ctx, msg, flags, NULL, timeout, NULL);
 		if (status < 0) {
@@ -791,24 +994,27 @@ static int sock_get_pkt_src_addr(struct net_context *ctx,
 	uint16_t *port;
 	enum net_ip_protocol proto = net_context_get_proto(ctx);
 	enum net_sock_type type = net_context_get_type(ctx);
+	net_sa_family_t family;
+	bool map_ipv4;
 
 	if (!addr || !pkt) {
 		return -EINVAL;
 	}
 
+	family = net_pkt_family(pkt);
+	map_ipv4 = IS_ENABLED(CONFIG_NET_IPV4_MAPPING_TO_IPV6) && family == NET_AF_INET &&
+		   net_context_get_family(ctx) == NET_AF_INET6 && !net_context_is_v6only_set(ctx);
+
 	net_pkt_cursor_backup(pkt, &backup);
 	net_pkt_cursor_init(pkt);
 
-	addr->sa_family = net_pkt_family(pkt);
-
-	if (IS_ENABLED(CONFIG_NET_IPV4) &&
-	    net_pkt_family(pkt) == NET_AF_INET) {
+	if (IS_ENABLED(CONFIG_NET_IPV4) && family == NET_AF_INET) {
 		NET_PKT_DATA_ACCESS_CONTIGUOUS_DEFINE(ipv4_access,
 						      struct net_ipv4_hdr);
 		struct net_sockaddr_in *addr4 = net_sin(addr);
 		struct net_ipv4_hdr *ipv4_hdr;
 
-		if (addrlen < sizeof(struct net_sockaddr_in)) {
+		if (addrlen < (map_ipv4 ? sizeof(struct net_sockaddr_in6) : sizeof(*addr4))) {
 			ret = -EINVAL;
 			goto error;
 		}
@@ -824,8 +1030,7 @@ static int sock_get_pkt_src_addr(struct net_context *ctx,
 
 		net_ipv4_addr_copy_raw((uint8_t *)&addr4->sin_addr, ipv4_hdr->src);
 		port = &addr4->sin_port;
-	} else if (IS_ENABLED(CONFIG_NET_IPV6) &&
-		   net_pkt_family(pkt) == NET_AF_INET6) {
+	} else if (IS_ENABLED(CONFIG_NET_IPV6) && family == NET_AF_INET6) {
 		NET_PKT_DATA_ACCESS_CONTIGUOUS_DEFINE(ipv6_access,
 						      struct net_ipv6_hdr);
 		struct net_sockaddr_in6 *addr6 = net_sin6(addr);
@@ -882,14 +1087,15 @@ static int sock_get_pkt_src_addr(struct net_context *ctx,
 		ret = -ENOTSUP;
 	}
 
-	if (IS_ENABLED(CONFIG_NET_IPV4_MAPPING_TO_IPV6) && net_pkt_family(pkt) == NET_AF_INET &&
-	    net_context_get_family(ctx) == NET_AF_INET6 && !net_context_is_v6only_set(ctx)) {
+	if (map_ipv4) {
 		struct net_sockaddr_in6 mapped_addr;
 
 		net_ipv6_addr_create_v4_mapped(&net_sin(addr)->sin_addr, &(mapped_addr.sin6_addr));
 		net_ipaddr_copy(&net_sin6(addr)->sin6_addr, &mapped_addr.sin6_addr);
-		addr->sa_family = NET_AF_INET6;
+		family = NET_AF_INET6;
 	}
+
+	addr->sa_family = family;
 
 error:
 	net_pkt_cursor_restore(pkt, &backup);
@@ -918,7 +1124,7 @@ static int sock_get_offload_pkt_src_addr(struct net_pkt *pkt,
 {
 	int ret = 0;
 
-	if (!addr || !pkt) {
+	if (addr == NULL || pkt == NULL || addrlen < sizeof(addr->sa_family)) {
 		return -EINVAL;
 	}
 
@@ -1256,10 +1462,14 @@ static int update_msg_controllen(struct net_msghdr *msg)
 	size_t cmsg_space = 0;
 
 	for (cmsg = NET_CMSG_FIRSTHDR(msg); cmsg != NULL; cmsg = NET_CMSG_NXTHDR(msg, cmsg)) {
-		if (cmsg->cmsg_len == 0) {
+		size_t left = (uint8_t *)msg->msg_control + msg->msg_controllen - (uint8_t *)cmsg;
+
+		/* Stop at the unused part of the buffer or at a header that does not fit */
+		if (cmsg->cmsg_len < sizeof(struct net_cmsghdr) || cmsg->cmsg_len > left) {
 			break;
 		}
-		cmsg_space += NET_ALIGN_H(cmsg->cmsg_len);
+
+		cmsg_space += MIN(NET_ALIGN_H(cmsg->cmsg_len), left);
 	}
 	msg->msg_controllen = cmsg_space;
 
@@ -1544,6 +1754,13 @@ static size_t zsock_recv_stream_immediate(struct net_context *ctx, uint8_t **buf
 				}
 
 				net_pkt_unref(pkt);
+			} else {
+				/* The receive window was opened by the data
+				 * read, so give its buffers back as well.
+				 */
+				while (pkt->buffer != pkt->cursor.buf) {
+					(void)net_pkt_frag_del(pkt, NULL, pkt->buffer);
+				}
 			}
 		} else if ((!do_recv || peek) && _max_len > 0) {
 			/* requeue packets when observing, do not requeue if it is the last packet
@@ -1644,6 +1861,14 @@ static ssize_t zsock_recv_stream_timed(struct net_context *ctx, struct net_msghd
 		if (!K_TIMEOUT_EQ(timeout, K_NO_WAIT)) {
 			res = zsock_wait_data(ctx, &timeout);
 			if (res < 0) {
+				/* Return the data already received in this
+				 * call (with MSG_WAITALL) instead of the
+				 * timeout or error.
+				 */
+				if (recv_len > 0) {
+					break;
+				}
+
 				return res;
 			}
 		}
@@ -1653,11 +1878,14 @@ again:
 			res = zsock_recv_stream_immediate(ctx, &buf, &available_len, flags);
 			recv_len += res;
 
-			if (res == 0 && recv_len == 0 && K_TIMEOUT_EQ(timeout, K_NO_WAIT)) {
-				return -EAGAIN;
+			if (res == 0 && K_TIMEOUT_EQ(timeout, K_NO_WAIT)) {
+				if (recv_len == 0) {
+					return -EAGAIN;
+				}
+
+				break;
 			}
 
-			buf = (uint8_t *)(msg->msg_iov[iovec].iov_base) + res;
 			max_len -= res;
 
 			if (available_len == 0) {
@@ -1683,10 +1911,12 @@ again:
 			res = zsock_recv_stream_immediate(ctx, &buf, &max_len, flags);
 			recv_len += res;
 
-			if (res == 0) {
-				if (recv_len == 0 && K_TIMEOUT_EQ(timeout, K_NO_WAIT)) {
+			if (res == 0 && K_TIMEOUT_EQ(timeout, K_NO_WAIT)) {
+				if (recv_len == 0) {
 					return -EAGAIN;
 				}
+
+				break;
 			}
 		}
 
@@ -3470,7 +3700,10 @@ static ssize_t sock_write_vmeth(void *obj, const void *buffer, size_t count)
 
 static void zsock_ctx_set_lock(struct net_context *ctx, struct k_mutex *lock)
 {
+	/* Not while a receive callback works on the queue without this lock */
+	(void)k_mutex_lock(&zsock_no_fd_lock, K_FOREVER);
 	ctx->cond.lock = lock;
+	(void)k_mutex_unlock(&zsock_no_fd_lock);
 }
 
 static int sock_ioctl_vmeth(void *obj, unsigned int request, va_list args)

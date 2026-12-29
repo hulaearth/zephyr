@@ -130,6 +130,7 @@ enum pairing_method {
 enum {
 	SMP_FLAG_CFM_DELAYED,	/* if confirm should be send when TK is valid */
 	SMP_FLAG_ENC_PENDING,	/* if waiting for an encryption change event */
+	SMP_FLAG_ENC_PAIRING_KEY, /* if encrypting with the key from this pairing */
 	SMP_FLAG_KEYS_DISTR,	/* if keys distribution phase is in progress */
 	SMP_FLAG_PAIRING,	/* if pairing is in progress */
 	SMP_FLAG_TIMEOUT,	/* if SMP timeout occurred */
@@ -1531,16 +1532,27 @@ static void convert_to_id_on_irk_match(struct bt_conn *conn, void *data)
 {
 	struct bt_keys *keys = data;
 
+	/* A disconnected object, which the application can keep, holds no keys */
+	if (conn->state == BT_CONN_DISCONNECTED) {
+		return;
+	}
+
 	if (!bt_addr_le_is_rpa(&conn->le.dst)) {
 		return;
 	}
 
 	if (bt_rpa_irk_matches(keys->irk.val, &conn->le.dst.a)) {
-		if (conn->le.keys != NULL && conn->le.keys != keys) {
-			bt_keys_clear(conn->le.keys);
+		/* An object being set up finds the keys once connected, and a failed attempt
+		 * has no teardown that would clear them.
+		 */
+		if (conn->state == BT_CONN_CONNECTED) {
+			if (conn->le.keys != NULL && conn->le.keys != keys) {
+				bt_keys_clear(conn->le.keys);
+			}
+
+			conn->le.keys = keys;
 		}
 
-		conn->le.keys = keys;
 		/* always update last use RPA */
 		bt_addr_copy(&keys->irk.rpa, &conn->le.dst.a);
 		bt_addr_le_copy(&conn->le.dst, &keys->addr);
@@ -2668,6 +2680,7 @@ static uint8_t legacy_pairing_random(struct bt_smp *smp)
 			return BT_SMP_ERR_UNSPECIFIED;
 		}
 
+		atomic_set_bit(smp->flags, SMP_FLAG_ENC_PAIRING_KEY);
 		atomic_set_bit(smp->flags, SMP_FLAG_ENC_PENDING);
 
 		if (IS_ENABLED(CONFIG_BT_SMP_USB_HCI_CTLR_WORKAROUND)) {
@@ -3058,6 +3071,7 @@ bool bt_smp_request_ltk(struct bt_conn *conn, uint64_t rand, uint16_t ediv, uint
 				     BT_SMP_MAX_ENC_KEY_SIZE - enc_size);
 		}
 
+		atomic_set_bit(smp->flags, SMP_FLAG_ENC_PAIRING_KEY);
 		atomic_set_bit(smp->flags, SMP_FLAG_ENC_PENDING);
 		return true;
 	}
@@ -4746,6 +4760,7 @@ static uint8_t smp_dhkey_check(struct bt_smp *smp, struct net_buf *buf)
 			return BT_SMP_ERR_UNSPECIFIED;
 		}
 
+		atomic_set_bit(smp->flags, SMP_FLAG_ENC_PAIRING_KEY);
 		atomic_set_bit(smp->flags, SMP_FLAG_ENC_PENDING);
 
 		if (IS_ENABLED(CONFIG_BT_SMP_USB_HCI_CTLR_WORKAROUND)) {
@@ -5033,6 +5048,7 @@ static void bt_smp_encrypt_change(struct bt_l2cap_chan *chan,
 {
 	struct bt_smp *smp = CONTAINER_OF(chan, struct bt_smp, chan.chan);
 	struct bt_conn *conn = chan->conn;
+	bool uses_pairing_key;
 
 	LOG_DBG("chan %p conn %p handle %u encrypt 0x%02x hci status 0x%02x %s", chan, conn,
 		conn->handle, conn->encrypt, hci_status, bt_hci_err_to_str(hci_status));
@@ -5045,8 +5061,15 @@ static void bt_smp_encrypt_change(struct bt_l2cap_chan *chan,
 		return;
 	}
 
+	/* Only an encryption with the key from this pairing concerns the
+	 * pairing: its failure fails the pairing and its success ends phase 2.
+	 * Any other encryption of the link while pairing, such as one with a
+	 * key stored by an earlier pairing, leaves the pairing as it is.
+	 */
+	uses_pairing_key = atomic_test_and_clear_bit(smp->flags, SMP_FLAG_ENC_PAIRING_KEY);
+
 	if (hci_status) {
-		if (atomic_test_bit(smp->flags, SMP_FLAG_PAIRING)) {
+		if (uses_pairing_key) {
 			uint8_t smp_err = smp_err_get(
 				bt_security_err_get(hci_status));
 
@@ -5068,6 +5091,10 @@ static void bt_smp_encrypt_change(struct bt_l2cap_chan *chan,
 	 */
 	if (!atomic_test_bit(smp->flags, SMP_FLAG_PAIRING)) {
 		smp_reset(smp);
+		return;
+	}
+
+	if (!uses_pairing_key) {
 		return;
 	}
 
@@ -6372,7 +6399,11 @@ void bt_smp_update_keys(struct bt_conn *conn)
 		return;
 	}
 
-	if (!atomic_test_bit(smp->flags, SMP_FLAG_PAIRING)) {
+	/* The keys and their properties below come from this pairing, so they
+	 * apply only once the link is encrypted with the key it generated. This
+	 * is set only during pairing, when that key is handed to the controller.
+	 */
+	if (!atomic_test_bit(smp->flags, SMP_FLAG_ENC_PAIRING_KEY)) {
 		return;
 	}
 

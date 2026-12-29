@@ -47,6 +47,9 @@ LOG_MODULE_REGISTER(bt_l2cap_br, CONFIG_BT_L2CAP_LOG_LEVEL);
 #define BR_CHAN_MONITOR(_w) CONTAINER_OF(k_work_delayable_from_work(_w), \
 					 struct bt_l2cap_br_chan, monitor_work)
 
+#define L2CAP_BR_ECHO_RTX(_w)                                                                      \
+	CONTAINER_OF(k_work_delayable_from_work(_w), struct bt_l2cap_br, echo_rtx_work)
+
 #define L2CAP_BR_PSM_START	0x0001
 #define L2CAP_BR_PSM_END	0xffff
 #define L2CAP_BR_PSM_DYN_START	0x1000
@@ -266,6 +269,12 @@ struct bt_l2cap_br {
 	 */
 	uint8_t info_fixed_chan;
 	uint32_t info_feat_mask;
+	/* Identifier of the outstanding Echo Request, 0 if there is none. Kept
+	 * apart from the signaling channel identifier, which tracks the
+	 * Information Request, so that both can be outstanding at once.
+	 */
+	uint8_t echo_ident;
+	struct k_work_delayable echo_rtx_work;
 
 };
 
@@ -581,6 +590,21 @@ static void l2cap_br_rtx_timeout(struct k_work *work)
 	default:
 		break;
 	}
+}
+
+static void l2cap_br_echo_clear(struct bt_l2cap_br *l2cap)
+{
+	l2cap->echo_ident = 0U;
+	(void)k_work_cancel_delayable(&l2cap->echo_rtx_work);
+}
+
+static void l2cap_br_echo_timeout(struct k_work *work)
+{
+	struct bt_l2cap_br *l2cap = L2CAP_BR_ECHO_RTX(work);
+
+	LOG_WRN("ECHO RSP timeout, ident %u", l2cap->echo_ident);
+
+	l2cap->echo_ident = 0U;
 }
 
 static uint8_t l2cap_br_get_ident(void)
@@ -5054,35 +5078,14 @@ send_rsp:
 	}
 }
 
-static struct bt_l2cap_br_chan *l2cap_br_remove_tx_cid(struct bt_conn *conn, uint16_t cid)
-{
-	struct bt_l2cap_chan *chan;
-	sys_snode_t *prev = NULL;
-
-	/* Protect fixed channels against accidental removal */
-	if (!L2CAP_BR_CID_IS_DYN(cid)) {
-		return NULL;
-	}
-
-	SYS_SLIST_FOR_EACH_CONTAINER(&conn->channels, chan, node) {
-		if (BR_CHAN(chan)->tx.cid == cid) {
-			sys_slist_remove(&conn->channels, prev, &chan->node);
-			return BR_CHAN(chan);
-		}
-
-		prev = &chan->node;
-	}
-
-	return NULL;
-}
-
 static void l2cap_br_disconn_req(struct bt_l2cap_br *l2cap, uint8_t ident, struct net_buf *buf)
 {
 	struct bt_conn *conn = l2cap->chan.chan.conn;
-	struct bt_l2cap_br_chan *chan;
+	struct bt_l2cap_br_chan *chan = NULL;
 	struct bt_l2cap_disconn_req *req = (void *)buf->data;
 	struct bt_l2cap_disconn_rsp *rsp;
 	struct bt_l2cap_sig_hdr *hdr;
+	struct bt_l2cap_chan *ch = NULL;
 	uint16_t scid, dcid;
 
 	if (buf->len < sizeof(*req)) {
@@ -5093,15 +5096,43 @@ static void l2cap_br_disconn_req(struct bt_l2cap_br *l2cap, uint8_t ident, struc
 	dcid = sys_le16_to_cpu(req->dcid);
 	scid = sys_le16_to_cpu(req->scid);
 
-	LOG_DBG("scid 0x%04x dcid 0x%04x", dcid, scid);
+	LOG_DBG("dcid 0x%04x scid 0x%04x", dcid, scid);
 
-	chan = l2cap_br_remove_tx_cid(conn, scid);
-	if (!chan) {
+	/* Lookup, CID checks and removal see one state of the channel list,
+	 * whatever thread adds or removes channels meanwhile
+	 */
+	bt_dev_lock();
+
+	/* Fixed channels are never disconnected */
+	if (L2CAP_BR_CID_IS_DYN(dcid)) {
+		ch = bt_l2cap_br_lookup_rx_cid(conn, dcid);
+	}
+
+	/* The source CID must be the peer's endpoint of the channel, which a
+	 * fixed CID never is
+	 */
+	if ((ch != NULL) && L2CAP_BR_CID_IS_DYN(scid) && (BR_CHAN(ch)->tx.cid == scid)) {
+		chan = BR_CHAN(ch);
+		bt_l2cap_chan_remove(conn, ch);
+	}
+
+	bt_dev_unlock();
+
+	if (ch == NULL) {
 		struct bt_l2cap_cmd_reject_cid_data data;
 
-		data.scid = req->scid;
-		data.dcid = req->dcid;
+		/* Local endpoint first, which is the destination of the request */
+		data.scid = req->dcid;
+		data.dcid = req->scid;
 		l2cap_br_send_reject(l2cap, ident, BT_L2CAP_REJ_INVALID_CID, &data, sizeof(data));
+		return;
+	}
+
+	if (chan == NULL) {
+		/* The destination CID names a channel and the source CID does
+		 * not: the request is silently discarded
+		 */
+		LOG_WRN("scid 0x%04x is not the remote endpoint of dcid 0x%04x", scid, dcid);
 		return;
 	}
 
@@ -5148,6 +5179,8 @@ static void l2cap_br_disconnected(struct bt_l2cap_chan *chan)
 		(void)k_work_cancel_delayable(&br_chan->rtx_work);
 		br_chan->ident = 0;
 	}
+
+	l2cap_br_echo_clear(l2cap);
 }
 
 int bt_l2cap_br_chan_disconnect(struct bt_l2cap_chan *chan)
@@ -5208,8 +5241,9 @@ int bt_l2cap_br_chan_disconnect(struct bt_l2cap_chan *chan)
 static void l2cap_br_disconn_rsp(struct bt_l2cap_br *l2cap, uint8_t ident, struct net_buf *buf)
 {
 	struct bt_conn *conn = l2cap->chan.chan.conn;
-	struct bt_l2cap_br_chan *chan;
+	struct bt_l2cap_br_chan *chan = NULL;
 	struct bt_l2cap_disconn_rsp *rsp = (void *)buf->data;
+	struct bt_l2cap_chan *ch = NULL;
 	uint16_t dcid, scid;
 
 	if (buf->len < sizeof(*rsp)) {
@@ -5222,17 +5256,33 @@ static void l2cap_br_disconn_rsp(struct bt_l2cap_br *l2cap, uint8_t ident, struc
 
 	LOG_DBG("dcid 0x%04x scid 0x%04x", dcid, scid);
 
-	chan = l2cap_br_remove_tx_cid(conn, dcid);
-	if (!chan) {
+	/* Lookup, identifier check and removal see one state of the channel
+	 * list, whatever thread adds or removes channels meanwhile
+	 */
+	bt_dev_lock();
+
+	/* Fixed channels are never disconnected */
+	if (L2CAP_BR_CID_IS_DYN(dcid)) {
+		ch = bt_l2cap_br_lookup_tx_cid(conn, dcid);
+	}
+
+	if ((ch != NULL) && (BR_CHAN(ch)->ident == ident)) {
+		chan = BR_CHAN(ch);
+		bt_l2cap_chan_remove(conn, ch);
+	}
+
+	bt_dev_unlock();
+
+	if (ch == NULL) {
 		LOG_WRN("No dcid 0x%04x channel found", dcid);
 		return;
 	}
 
-	if (chan->ident != ident) {
-		LOG_WRN("ident mismatch (%u != %u)!", chan->ident, ident);
+	if (chan == NULL) {
+		LOG_WRN("ident %u is not the pending request's on dcid 0x%04x", ident, dcid);
 		return;
 	}
-	chan->ident = 0;
+	chan->ident = 0U;
 
 	bt_l2cap_br_chan_del(&chan->chan);
 }
@@ -5473,6 +5523,12 @@ static void l2cap_br_reject_rsp(struct bt_l2cap_br *l2cap, uint8_t ident, struct
 	struct bt_conn *conn = l2cap->chan.chan.conn;
 	struct bt_l2cap_br_chan *chan;
 
+	if ((l2cap->echo_ident != 0U) && (ident == l2cap->echo_ident)) {
+		LOG_WRN("ECHO REQ rejected");
+		l2cap_br_echo_clear(l2cap);
+		return;
+	}
+
 	do {
 		chan = bt_l2cap_br_lookup_ident(conn, ident);
 		if (chan != NULL) {
@@ -5506,10 +5562,14 @@ static void l2cap_br_echo_rsp(struct bt_l2cap_br *l2cap, uint8_t ident, struct n
 	struct bt_l2cap_br_echo_cb *callback;
 	struct net_buf_simple_state state;
 
-	if (ident != l2cap->chan.ident) {
-		LOG_WRN("ident mismatch (%u != %u)!", l2cap->chan.ident, ident);
-		goto failed;
+	if ((l2cap->echo_ident == 0U) || (ident != l2cap->echo_ident)) {
+		/* Not a response to the outstanding request, if any */
+		LOG_WRN("ident mismatch (%u != %u)!", l2cap->echo_ident, ident);
+		return;
 	}
+
+	/* Cleared first so that the callbacks can send the next request */
+	l2cap_br_echo_clear(l2cap);
 
 	net_buf_simple_save(&buf->b, &state);
 
@@ -5520,11 +5580,6 @@ static void l2cap_br_echo_rsp(struct bt_l2cap_br *l2cap, uint8_t ident, struct n
 			net_buf_simple_restore(&buf->b, &state);
 		}
 	}
-
-failed:
-	l2cap->chan.ident = 0;
-	/* Release RTX work since got the response */
-	k_work_cancel_delayable(&l2cap->chan.rtx_work);
 }
 
 static void l2cap_br_sig_handle(struct bt_l2cap_br *l2cap, struct bt_l2cap_sig_hdr *hdr,
@@ -6962,6 +7017,8 @@ static int l2cap_br_accept(struct bt_conn *conn, struct bt_l2cap_chan **chan)
 	*chan = &l2cap->chan.chan;
 	k_queue_init(&l2cap->recv_pending_queue);
 	atomic_set(l2cap->chan.flags, 0);
+	l2cap->echo_ident = 0U;
+	k_work_init_delayable(&l2cap->echo_rtx_work, l2cap_br_echo_timeout);
 	return 0;
 }
 
@@ -7019,6 +7076,7 @@ int bt_l2cap_br_echo_cb_unregister(struct bt_l2cap_br_echo_cb *cb)
 int bt_l2cap_br_echo_req(struct bt_conn *conn, struct net_buf *buf)
 {
 	struct bt_l2cap_chan *chan;
+	struct bt_l2cap_br *l2cap;
 	struct bt_l2cap_sig_hdr *hdr;
 	struct net_buf_simple_state state;
 	int err;
@@ -7053,7 +7111,9 @@ int bt_l2cap_br_echo_req(struct bt_conn *conn, struct net_buf *buf)
 		return -ENOTCONN;
 	}
 
-	if (BR_CHAN(chan)->ident) {
+	l2cap = CONTAINER_OF(BR_CHAN(chan), struct bt_l2cap_br, chan);
+
+	if (l2cap->echo_ident != 0U) {
 		LOG_ERR("Waiting for ECHO RSP");
 		return -EBUSY;
 	}
@@ -7066,20 +7126,19 @@ int bt_l2cap_br_echo_req(struct bt_conn *conn, struct net_buf *buf)
 	hdr->ident = l2cap_br_get_ident();
 	hdr->len = sys_cpu_to_le16(buf->len - sizeof(*hdr));
 
-	/* Set the ident for the signaling request */
-	BR_CHAN(chan)->ident = hdr->ident;
+	/* Set before sending, since the response can come before the send returns */
+	l2cap->echo_ident = hdr->ident;
+	bt_work_reschedule(&l2cap->echo_rtx_work, L2CAP_BR_ECHO_TIMEOUT);
 
 	err = bt_l2cap_br_send_cb(conn, BT_L2CAP_CID_BR_SIG, buf, NULL, NULL);
 	if (err != 0) {
 		/* No response can come to a request that was not sent, and the
 		 * caller still owns the buffer.
 		 */
-		BR_CHAN(chan)->ident = 0;
+		l2cap_br_echo_clear(l2cap);
 		net_buf_simple_restore(&buf->b, &state);
 		return err;
 	}
-
-	bt_work_reschedule(&BR_CHAN(chan)->rtx_work, L2CAP_BR_ECHO_TIMEOUT);
 
 	return 0;
 }

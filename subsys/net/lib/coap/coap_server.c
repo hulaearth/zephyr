@@ -168,11 +168,19 @@ static int init_error_response_packet(struct coap_packet *response,
 	return coap_packet_init(response, buf, buf_len, COAP_VERSION_1, type, tkl, token, code, id);
 }
 
+/* Send an error response. It is protected with ctx, or sent as a plain CoAP
+ * message if ctx is NULL.
+ */
 static int send_error_response(const struct coap_service *service,
 			       const struct coap_packet *request, uint8_t code,
 			       const struct net_sockaddr *client_addr,
-			       net_socklen_t client_addr_len, uint8_t *buf, size_t buf_len)
+			       net_socklen_t client_addr_len, uint8_t *buf, size_t buf_len,
+			       struct coap_oscore_context *ctx)
 {
+	struct coap_oscore_protect_params oscore_params = {
+		.mode = (ctx != NULL) ? OSCORE_PROTECT_FORCE : OSCORE_PROTECT_SKIP,
+		.ctx = ctx,
+	};
 	struct coap_packet response;
 	int ret;
 
@@ -181,10 +189,6 @@ static int send_error_response(const struct coap_service *service,
 		return ret;
 	}
 
-	struct coap_oscore_protect_params oscore_params = {
-		.mode = OSCORE_PROTECT_SKIP,
-		.ctx = NULL,
-	};
 	return coap_service_send_internal(service, &response, client_addr, client_addr_len, NULL,
 					  &oscore_params);
 }
@@ -415,12 +419,24 @@ static int coap_server_process(int sock_fd)
 		return ret;
 	}
 
-	/* RFC 7252 Section 5.4.1: Check for unsupported critical options before processing.
-	 * This must happen before any OSCORE-specific logic to ensure fail-closed behavior.
-	 */
 	uint16_t unsupported_opt;
 
-	ret = coap_check_unsupported_critical_options(&request, &unsupported_opt);
+#if defined(CONFIG_COAP_OSCORE)
+	request_has_oscore = coap_oscore_msg_has_oscore(&request);
+#endif
+
+	if (request_has_oscore && coap_packet_is_request(&request)) {
+		/* RFC 8613 Section 8.2: the outer Class E options of an OSCORE request
+		 * are discarded, so its options are checked once it is decrypted.
+		 */
+		ret = 0;
+	} else {
+		/* RFC 7252 Section 5.4.1: Check for unsupported critical options before
+		 * processing.
+		 */
+		ret = coap_check_unsupported_critical_options(&request, &unsupported_opt);
+	}
+
 	if (ret == -ENOTSUP) {
 		/* RFC 7252 Section 5.4.1: Handle unrecognized critical option */
 		uint8_t msg_type = coap_header_get_type(&request);
@@ -503,9 +519,6 @@ static int coap_server_process(int sock_fd)
 	service->data->current_local_addr = local_addr;
 
 	type = coap_header_get_type(&request);
-#if defined(CONFIG_COAP_OSCORE)
-	request_has_oscore = coap_oscore_msg_has_oscore(&request);
-#endif
 
 	if (received > sizeof(buf) ||
 	    (!request_has_oscore && received > CONFIG_COAP_SERVER_MESSAGE_SIZE)) {
@@ -562,7 +575,8 @@ static int coap_server_process(int sock_fd)
 		 */
 		LOG_WRN("OSCORE request on non-OSCORE service %s, rejecting", service->name);
 		(void)send_error_response(service, &request, COAP_RESPONSE_CODE_BAD_OPTION,
-					  net_sad(&client_addr), client_addr_len, buf, sizeof(buf));
+					  net_sad(&client_addr), client_addr_len, buf, sizeof(buf),
+					  NULL);
 		ret = -ENOTSUP;
 		goto unlock;
 	}
@@ -584,13 +598,19 @@ static int coap_server_process(int sock_fd)
 				(void)send_oscore_echo_challenge(
 					service, &request, net_sad(&client_addr), client_addr_len,
 					buf, sizeof(buf), oscore_ctx);
+			} else if ((ret == -ENOTSUP) &&
+				   (coap_header_get_type(&request) != COAP_TYPE_CON)) {
+				/* RFC 7252 Section 5.4.1: a NON request with a repeated or
+				 * too long OSCORE option is rejected silently.
+				 */
+				LOG_DBG("Rejected NON request with a bad OSCORE option");
 			} else {
 				/* RFC 8613 Section 8.2: OSCORE errors are sent as simple CoAP
 				 * responses without OSCORE processing
 				 */
 				(void)send_error_response(service, &request, error_code,
 							  net_sad(&client_addr), client_addr_len,
-							  buf, sizeof(buf));
+							  buf, sizeof(buf), NULL);
 			}
 			goto unlock;
 		}
@@ -605,6 +625,25 @@ static int coap_server_process(int sock_fd)
 		}
 
 		LOG_DBG("OSCORE request verified and decrypted");
+
+		/* The options of the inner message are only visible now. */
+		ret = coap_check_unsupported_critical_options(&request, &unsupported_opt);
+		if (ret == -ENOTSUP) {
+			LOG_WRN("Unsupported critical option %u in OSCORE request",
+				unsupported_opt);
+
+			if (coap_header_get_type(&request) == COAP_TYPE_CON) {
+				/* RFC 8613 Section 8.2: an error from processing a
+				 * verified request is sent as a protected response.
+				 */
+				(void)send_error_response(service, &request,
+							  COAP_RESPONSE_CODE_BAD_OPTION,
+							  net_sad(&client_addr), client_addr_len,
+							  buf, sizeof(buf), oscore_ctx);
+			}
+
+			goto unlock;
+		}
 
 		/* RFC 8613 Section 8.3: Track OSCORE exchanges to protect responses */
 		uint8_t token[COAP_TOKEN_MAX_LEN];
@@ -624,7 +663,7 @@ static int coap_server_process(int sock_fd)
 						service, &request,
 						COAP_RESPONSE_CODE_SERVICE_UNAVAILABLE,
 						net_sad(&client_addr), client_addr_len, buf,
-						sizeof(buf));
+						sizeof(buf), oscore_ctx);
 					ret = -ENOMEM;
 					goto unlock;
 				}
@@ -641,7 +680,8 @@ static int coap_server_process(int sock_fd)
 	} else if (service->oscore_required) {
 		LOG_WRN("Service requires OSCORE but request is not protected");
 		(void)send_error_response(service, &request, COAP_RESPONSE_CODE_UNAUTHORIZED,
-					  net_sad(&client_addr), client_addr_len, buf, sizeof(buf));
+					  net_sad(&client_addr), client_addr_len, buf, sizeof(buf),
+					  NULL);
 		ret = -EACCES;
 		goto unlock;
 	}

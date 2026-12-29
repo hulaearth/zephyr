@@ -75,6 +75,7 @@ enum {
 	BT_CONN_USER,                         /* user I/O when pairing */
 	BT_CONN_BR_PAIRING,                   /* BR connection in pairing context */
 	BT_CONN_BR_PAIRED,                    /* BR connection pairing is done */
+	BT_CONN_BR_IO_CAPA_INVALID,           /* BR peer sent invalid IO capabilities */
 	BT_CONN_BR_NOBOND,                    /* SSP no bond pairing tracker */
 	BT_CONN_BR_GENERAL_BONDING,           /* BR general bonding */
 	BT_CONN_BR_PAIRING_INITIATOR,         /* local host starts authentication */
@@ -168,6 +169,9 @@ struct bt_conn_sco {
 	/* Reference to ACL Connection */
 	struct bt_conn          *acl;
 
+	/* Address of the peer at setup, as the reference can go away at any time */
+	bt_addr_t               dst;
+
 	/* Reference to the struct bt_sco_chan */
 	struct bt_sco_chan      *chan;
 
@@ -182,6 +186,9 @@ struct bt_conn_iso {
 #if defined(CONFIG_BT_ISO_UNICAST)
 	/* Reference to ACL Connection */
 	struct bt_conn          *acl;
+
+	/* Address of the peer at setup, as the reference can go away at any time */
+	bt_addr_le_t            dst;
 #endif /* CONFIG_BT_ISO_UNICAST */
 
 	/* Reference to the struct bt_iso_chan */

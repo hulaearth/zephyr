@@ -1349,6 +1349,59 @@ ZTEST_USER(net_socket_tcp, test_v4_sendto_recvmsg)
 	k_sleep(TCP_TEARDOWN_TIMEOUT);
 }
 
+/* recvmsg() copies at most msg_namelen bytes of the peer address and still
+ * reports the full address size in msg_namelen.
+ */
+ZTEST_USER(net_socket_tcp, test_v4_recvmsg_short_namelen)
+{
+	int c_sock;
+	int s_sock;
+	int new_sock;
+	struct net_sockaddr_in c_saddr;
+	struct net_sockaddr_in s_saddr;
+	struct net_sockaddr_in6 addr;
+	uint8_t unchanged[sizeof(addr)];
+	char buf[sizeof(TEST_STR_SMALL)];
+	struct net_iovec io_vector[1];
+	struct net_msghdr msg;
+
+	prepare_sock_tcp_v4(MY_IPV4_ADDR, CLIENT_PORT, &c_sock, &c_saddr);
+	prepare_sock_tcp_v4(MY_IPV4_ADDR, SERVER_PORT, &s_sock, &s_saddr);
+
+	test_bind(c_sock, (struct net_sockaddr *)&c_saddr, sizeof(c_saddr));
+	test_bind(s_sock, (struct net_sockaddr *)&s_saddr, sizeof(s_saddr));
+	test_listen(s_sock);
+
+	test_connect(c_sock, (struct net_sockaddr *)&s_saddr, sizeof(s_saddr));
+	test_send(c_sock, TEST_STR_SMALL, strlen(TEST_STR_SMALL), 0);
+
+	test_accept(s_sock, &new_sock, NULL, NULL);
+
+	(void)memset(&addr, 0xaa, sizeof(addr));
+	(void)memset(unchanged, 0xaa, sizeof(unchanged));
+
+	io_vector[0].iov_base = buf;
+	io_vector[0].iov_len = sizeof(buf);
+
+	(void)memset(&msg, 0, sizeof(msg));
+	msg.msg_iov = io_vector;
+	msg.msg_iovlen = 1;
+	msg.msg_name = &addr;
+	msg.msg_namelen = 1U;
+
+	test_recvmsg(new_sock, &msg, 0, strlen(TEST_STR_SMALL), __LINE__);
+	zassert_mem_equal(buf, TEST_STR_SMALL, strlen(TEST_STR_SMALL), "wrong data");
+	zassert_equal(msg.msg_namelen, sizeof(struct net_sockaddr_in), "wrong addrlen");
+	zassert_mem_equal((uint8_t *)&addr + 1, &unchanged[1], sizeof(addr) - 1,
+			  "recvmsg wrote past msg_namelen");
+
+	test_close(new_sock);
+	test_close(s_sock);
+	test_close(c_sock);
+
+	k_sleep(TCP_TEARDOWN_TIMEOUT);
+}
+
 void _test_recv_enotconn(int c_sock, int s_sock)
 {
 	char rx_buf[1] = {0};
@@ -2355,6 +2408,39 @@ static void test_msg_waitall_tx_work_handler(struct k_work *work)
 	}
 }
 
+/* recvmsg() with MSG_WAITALL fills each iovec in several reads, one byte each */
+static void test_msg_waitall_recvmsg(int c_sock, int new_sock)
+{
+	static const char data[] = "0123456789";
+	struct test_msg_waitall_data test_data = {
+		.sock = c_sock,
+		.data = (const uint8_t *)data,
+		.offset = 0,
+		.retries = sizeof(data) - 1,
+	};
+	uint8_t rx_buf[sizeof(data) - 1] = { 0 };
+	struct net_iovec iov[2] = {
+		{ .iov_base = rx_buf, .iov_len = sizeof(rx_buf) / 2 },
+		{ .iov_base = rx_buf + sizeof(rx_buf) / 2,
+		  .iov_len = sizeof(rx_buf) - sizeof(rx_buf) / 2 },
+	};
+	struct net_msghdr msg = {
+		.msg_iov = iov,
+		.msg_iovlen = ARRAY_SIZE(iov),
+	};
+	struct k_work_sync sync;
+	ssize_t ret;
+
+	k_work_init_delayable(&test_data.tx_work, test_msg_waitall_tx_work_handler);
+	k_work_reschedule(&test_data.tx_work, K_MSEC(10));
+
+	ret = zsock_recvmsg(new_sock, &msg, ZSOCK_MSG_WAITALL);
+	(void)k_work_cancel_delayable_sync(&test_data.tx_work, &sync);
+
+	zexpect_equal(ret, sizeof(rx_buf), "Invalid length received (%zd)", ret);
+	zexpect_mem_equal(rx_buf, data, sizeof(rx_buf), "Invalid data received");
+}
+
 ZTEST(net_socket_tcp, test_v4_msg_waitall)
 {
 	struct test_msg_waitall_data test_data = {
@@ -2402,6 +2488,8 @@ ZTEST(net_socket_tcp, test_v4_msg_waitall)
 			  "Invalid data received");
 	k_work_cancel_delayable(&test_data.tx_work);
 
+	test_msg_waitall_recvmsg(c_sock, new_sock);
+
 	/* MSG_WAITALL + SO_RCVTIMEO - make sure recv returns the amount of data
 	 * received so far
 	 */
@@ -2417,7 +2505,7 @@ ZTEST(net_socket_tcp, test_v4_msg_waitall)
 			      test_msg_waitall_tx_work_handler);
 	k_work_reschedule(&test_data.tx_work, K_MSEC(10));
 
-	ret = zsock_recv(new_sock, rx_buf, sizeof(rx_buf) - 1, ZSOCK_MSG_WAITALL);
+	ret = zsock_recv(new_sock, rx_buf, sizeof(rx_buf), ZSOCK_MSG_WAITALL);
 	if (ret < 0) {
 		LOG_ERR("receive return val %i", ret);
 	}
@@ -2425,6 +2513,18 @@ ZTEST(net_socket_tcp, test_v4_msg_waitall)
 	zassert_mem_equal(rx_buf, TEST_STR_SMALL, sizeof(rx_buf) - 1,
 			  "Invalid data received");
 	k_work_cancel_delayable(&test_data.tx_work);
+
+	/* MSG_WAITALL + MSG_DONTWAIT - make sure recv returns the data that is
+	 * already queued
+	 */
+	memset(rx_buf, 0, sizeof(rx_buf));
+	test_send(c_sock, TEST_STR_SMALL, sizeof(rx_buf) - 1, 0);
+	k_msleep(THREAD_SLEEP);
+
+	ret = zsock_recv(new_sock, rx_buf, sizeof(rx_buf), ZSOCK_MSG_WAITALL | ZSOCK_MSG_DONTWAIT);
+	zassert_equal(ret, sizeof(rx_buf) - 1, "Invalid length received");
+	zassert_mem_equal(rx_buf, TEST_STR_SMALL, sizeof(rx_buf) - 1,
+			  "Invalid data received");
 
 	test_close(new_sock);
 	test_close(s_sock);
@@ -2479,6 +2579,8 @@ ZTEST(net_socket_tcp, test_v6_msg_waitall)
 			  "Invalid data received");
 	k_work_cancel_delayable(&test_data.tx_work);
 
+	test_msg_waitall_recvmsg(c_sock, new_sock);
+
 	/* MSG_WAITALL + SO_RCVTIMEO - make sure recv returns the amount of data
 	 * received so far
 	 */
@@ -2494,11 +2596,23 @@ ZTEST(net_socket_tcp, test_v6_msg_waitall)
 			      test_msg_waitall_tx_work_handler);
 	k_work_reschedule(&test_data.tx_work, K_MSEC(10));
 
-	ret = zsock_recv(new_sock, rx_buf, sizeof(rx_buf) - 1, ZSOCK_MSG_WAITALL);
+	ret = zsock_recv(new_sock, rx_buf, sizeof(rx_buf), ZSOCK_MSG_WAITALL);
 	zassert_equal(ret, sizeof(rx_buf) - 1, "Invalid length received");
 	zassert_mem_equal(rx_buf, TEST_STR_SMALL, sizeof(rx_buf) - 1,
 			  "Invalid data received");
 	k_work_cancel_delayable(&test_data.tx_work);
+
+	/* MSG_WAITALL + MSG_DONTWAIT - make sure recv returns the data that is
+	 * already queued
+	 */
+	memset(rx_buf, 0, sizeof(rx_buf));
+	test_send(c_sock, TEST_STR_SMALL, sizeof(rx_buf) - 1, 0);
+	k_msleep(THREAD_SLEEP);
+
+	ret = zsock_recv(new_sock, rx_buf, sizeof(rx_buf), ZSOCK_MSG_WAITALL | ZSOCK_MSG_DONTWAIT);
+	zassert_equal(ret, sizeof(rx_buf) - 1, "Invalid length received");
+	zassert_mem_equal(rx_buf, TEST_STR_SMALL, sizeof(rx_buf) - 1,
+			  "Invalid data received");
 
 	test_close(new_sock);
 	test_close(s_sock);

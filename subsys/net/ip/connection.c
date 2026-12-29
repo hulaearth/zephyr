@@ -614,6 +614,7 @@ static void conn_raw_socket_deliver(struct net_pkt *pkt, struct net_conn *conn,
 {
 	struct net_pkt *raw_pkt;
 	struct net_pkt_cursor cur;
+	__maybe_unused size_t raw_len = 0;
 
 	net_pkt_cursor_backup(pkt, &cur);
 	net_pkt_cursor_init(pkt);
@@ -630,14 +631,21 @@ static void conn_raw_socket_deliver(struct net_pkt *pkt, struct net_conn *conn,
 		goto out;
 	}
 
+	/* Unless the callback drops raw_pkt, it hands it to a socket whose
+	 * reader may release it before the callback returns, so take the
+	 * length for the statistics first.
+	 */
+	if (IS_ENABLED(CONFIG_NET_STATISTICS_RAW) && !is_ip) {
+		raw_len = net_pkt_get_len(raw_pkt);
+	}
+
 	if (conn->cb(conn, raw_pkt, NULL, NULL, conn->user_data) == NET_DROP) {
 		if (!is_ip) {
 			net_stats_update_raw_drop(net_pkt_iface(pkt));
 		}
 		net_pkt_unref(raw_pkt);
 	} else if (!is_ip) {
-		net_stats_update_raw_recv(net_pkt_iface(pkt),
-					 net_pkt_get_len(raw_pkt));
+		net_stats_update_raw_recv(net_pkt_iface(pkt), raw_len);
 	}
 
 out:
@@ -1020,6 +1028,15 @@ enum net_verdict net_conn_input(struct net_pkt *pkt,
 				if (!mcast_pkt) {
 					k_mutex_unlock(&conn_lock);
 					goto drop;
+				}
+
+				/* The clone does not carry the UDP options surplus length,
+				 * as it shares storage with a TCP field, so copy it here.
+				 */
+				if (IS_ENABLED(CONFIG_NET_UDP_OPTIONS) &&
+				    proto == NET_IPPROTO_UDP) {
+					net_pkt_set_udp_opt_surplus_len(
+						mcast_pkt, net_pkt_udp_opt_surplus_len(pkt));
 				}
 
 				if (conn->cb(conn, mcast_pkt, ip_hdr, proto_hdr, conn->user_data) ==

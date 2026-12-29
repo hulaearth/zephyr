@@ -149,8 +149,12 @@ static struct bt_l2cap_le_chan *l2cap_chan_alloc_cid(struct bt_conn *conn,
 static struct bt_l2cap_le_chan *
 __l2cap_lookup_ident(struct bt_conn *conn, uint16_t ident, uint16_t req_opcode, bool remove)
 {
+	struct bt_l2cap_le_chan *found = NULL;
 	struct bt_l2cap_chan *chan;
 	sys_snode_t *prev = NULL;
+
+	/* chan_queue() checks this list under the host lock */
+	bt_dev_lock();
 
 	SYS_SLIST_FOR_EACH_CONTAINER(&conn->channels, chan, node) {
 		if ((BT_L2CAP_LE_CHAN(chan)->ident == ident) &&
@@ -160,13 +164,16 @@ __l2cap_lookup_ident(struct bt_conn *conn, uint16_t ident, uint16_t req_opcode, 
 				sys_slist_remove(&conn->channels, prev,
 						 &chan->node);
 			}
-			return BT_L2CAP_LE_CHAN(chan);
+			found = BT_L2CAP_LE_CHAN(chan);
+			break;
 		}
 
 		prev = &chan->node;
 	}
 
-	return NULL;
+	bt_dev_unlock();
+
+	return found;
 }
 #endif /* CONFIG_BT_L2CAP_DYNAMIC_CHANNEL */
 
@@ -175,14 +182,19 @@ void bt_l2cap_chan_remove(struct bt_conn *conn, struct bt_l2cap_chan *ch)
 	struct bt_l2cap_chan *chan;
 	sys_snode_t *prev = NULL;
 
+	/* chan_queue() checks this list under the host lock */
+	bt_dev_lock();
+
 	SYS_SLIST_FOR_EACH_CONTAINER(&conn->channels, chan, node) {
 		if (chan == ch) {
 			sys_slist_remove(&conn->channels, prev, &chan->node);
-			return;
+			break;
 		}
 
 		prev = &chan->node;
 	}
+
+	bt_dev_unlock();
 }
 
 const char *bt_l2cap_chan_state_str(bt_l2cap_chan_state_t state)
@@ -346,10 +358,14 @@ static void l2cap_rx_process(struct k_work *work)
 void bt_l2cap_chan_add(struct bt_conn *conn, struct bt_l2cap_chan *chan,
 		       bt_l2cap_chan_destroy_t destroy)
 {
-	/* Attach channel to the connection */
+	/* Attach channel to the connection. Removals and chan_queue() hold
+	 * the host lock as well.
+	 */
+	bt_dev_lock();
 	sys_slist_append(&conn->channels, &chan->node);
 	chan->conn = conn;
 	chan->destroy = destroy;
+	bt_dev_unlock();
 
 	LOG_DBG("conn %p chan %p", conn, chan);
 }
@@ -511,10 +527,16 @@ static struct net_buf *l2cap_create_le_sig_pdu(uint8_t code, uint8_t ident,
  */
 static int l2cap_send_sig(struct bt_conn *conn, struct net_buf *buf)
 {
-	struct bt_l2cap_chan *ch = bt_l2cap_le_lookup_tx_cid(conn, BT_L2CAP_CID_LE_SIG);
-	struct bt_l2cap_le_chan *chan = BT_L2CAP_LE_CHAN(ch);
+	int err = -ENOTCONN;
 
-	int err = bt_l2cap_send_pdu(chan, buf, NULL, NULL);
+	/* A caller on another thread may find the connection gone */
+	if (conn != NULL) {
+		struct bt_l2cap_chan *ch = bt_l2cap_le_lookup_tx_cid(conn, BT_L2CAP_CID_LE_SIG);
+
+		if (ch != NULL) {
+			err = bt_l2cap_send_pdu(BT_L2CAP_LE_CHAN(ch), buf, NULL, NULL);
+		}
+	}
 
 	if (err) {
 		net_buf_unref(buf);
@@ -577,29 +599,27 @@ static int l2cap_le_conn_req(struct bt_l2cap_le_chan *ch)
 }
 
 #if defined(CONFIG_BT_L2CAP_ECRED)
-static int l2cap_ecred_conn_req(struct bt_l2cap_chan **chan, int channels)
+struct net_buf *bt_l2cap_ecred_conn_req_alloc(size_t channels)
 {
-	struct net_buf *buf;
+	return l2cap_create_le_sig_pdu(BT_L2CAP_ECRED_CONN_REQ, get_ident(),
+				       sizeof(struct bt_l2cap_ecred_conn_req) +
+					       (channels * sizeof(uint16_t)));
+}
+
+/* Fill and send a request from bt_l2cap_ecred_conn_req_alloc(), allocated for
+ * at least as many channels
+ */
+static void l2cap_ecred_conn_req_send(struct bt_l2cap_chan **chan, int channels,
+				      struct net_buf *buf)
+{
+	struct bt_l2cap_sig_hdr *hdr = (struct bt_l2cap_sig_hdr *)buf->data;
 	struct bt_l2cap_ecred_conn_req *req;
 	struct bt_l2cap_le_chan *ch;
 	int i;
-	uint8_t ident;
 	__maybe_unused uint16_t req_psm;
 	__maybe_unused uint16_t req_mtu;
 
-	if (!chan || !channels) {
-		return -EINVAL;
-	}
-
-	ident = get_ident();
-
-	buf = l2cap_create_le_sig_pdu(BT_L2CAP_ECRED_CONN_REQ, ident,
-				      sizeof(*req) +
-				      (channels * sizeof(uint16_t)));
-
-	if (!buf) {
-		return -ENOMEM;
-	}
+	hdr->len = sys_cpu_to_le16(sizeof(*req) + (channels * sizeof(uint16_t)));
 
 	req = net_buf_add(buf, sizeof(*req));
 
@@ -621,13 +641,29 @@ static int l2cap_ecred_conn_req(struct bt_l2cap_chan **chan, int channels)
 		__ASSERT(ch->tx.mtu == req_mtu,
 			 "The MTU shall be the same for channels in the same request.");
 
-		ch->ident = ident;
+		ch->ident = hdr->ident;
 		ch->pending_req = BT_L2CAP_ECRED_CONN_REQ;
 
 		net_buf_add_le16(buf, ch->rx.cid);
 	}
 
 	l2cap_chan_send_req(*chan, buf, L2CAP_CONN_TIMEOUT);
+}
+
+static int l2cap_ecred_conn_req(struct bt_l2cap_chan **chan, int channels)
+{
+	struct net_buf *buf;
+
+	if (chan == NULL || channels == 0) {
+		return -EINVAL;
+	}
+
+	buf = bt_l2cap_ecred_conn_req_alloc(channels);
+	if (buf == NULL) {
+		return -ENOMEM;
+	}
+
+	l2cap_ecred_conn_req_send(chan, channels, buf);
 
 	return 0;
 }
@@ -720,6 +756,7 @@ struct net_buf *bt_l2cap_create_pdu_timeout(struct net_buf_pool *pool,
 static void raise_data_ready(struct bt_l2cap_le_chan *le_chan)
 {
 	__maybe_unused bool added;
+	struct bt_conn *conn;
 
 	/* The l2cap_data_ready list is only ever modified under the host
 	 * lock: here (append, any thread context), in cancel_data_ready()
@@ -728,21 +765,26 @@ static void raise_data_ready(struct bt_l2cap_le_chan *le_chan)
 	 */
 	bt_dev_lock();
 
-	if (!sys_slist_find(&le_chan->chan.conn->l2cap_data_ready,
-				 &le_chan->_pdu_ready, NULL)) {
-		sys_slist_append(&le_chan->chan.conn->l2cap_data_ready,
-				 &le_chan->_pdu_ready);
+	/* l2cap_chan_del() clears the connection of a channel it deletes */
+	conn = le_chan->chan.conn;
+	if (conn == NULL) {
+		bt_dev_unlock();
+		return;
+	}
+
+	if (!sys_slist_find(&conn->l2cap_data_ready, &le_chan->_pdu_ready, NULL)) {
+		sys_slist_append(&conn->l2cap_data_ready, &le_chan->_pdu_ready);
 
 		added = true;
 	} else {
 		added = false;
 	}
 
+	bt_conn_data_ready(conn);
+
 	bt_dev_unlock();
 
 	LOG_DBG("L2CAP channel %p data ready %s", le_chan, added ? "added" : "already added");
-
-	bt_conn_data_ready(le_chan->chan.conn);
 }
 
 static void lower_data_ready(struct bt_l2cap_le_chan *le_chan)
@@ -780,13 +822,36 @@ static void cancel_data_ready(struct bt_l2cap_le_chan *le_chan)
 	bt_dev_unlock();
 }
 
+/* Disconnection takes a channel off conn->channels, and shutdown marks it,
+ * under the host lock before draining the channel's queue: queue under the
+ * lock, and only on a channel that is still on the list and not shut down.
+ */
+static int chan_queue(struct bt_l2cap_le_chan *le_chan, struct net_buf **buf)
+{
+	struct bt_conn *conn;
+	int err = 0;
+
+	bt_dev_lock();
+
+	conn = le_chan->chan.conn;
+	if (conn == NULL || conn->state != BT_CONN_CONNECTED ||
+	    !sys_slist_find(&conn->channels, &le_chan->chan.node, NULL)) {
+		err = -ENOTCONN;
+	} else if (atomic_test_bit(le_chan->chan.status, BT_L2CAP_STATUS_SHUTDOWN)) {
+		err = -ESHUTDOWN;
+	} else {
+		k_fifo_put(&le_chan->tx_queue, net_buf_take(buf));
+		raise_data_ready(le_chan);
+	}
+
+	bt_dev_unlock();
+
+	return err;
+}
+
 int bt_l2cap_send_pdu(struct bt_l2cap_le_chan *le_chan, struct net_buf *pdu,
 		      bt_conn_tx_cb_t cb, void *user_data)
 {
-	if (!le_chan->chan.conn || le_chan->chan.conn->state != BT_CONN_CONNECTED) {
-		return -ENOTCONN;
-	}
-
 	if (pdu->ref != 1) {
 		/* The host may alter the buf contents when fragmenting. Higher
 		 * layers cannot expect the buf contents to stay intact. Extra
@@ -808,11 +873,7 @@ int bt_l2cap_send_pdu(struct bt_l2cap_le_chan *le_chan, struct net_buf *pdu,
 	make_closure(pdu->user_data, cb, user_data);
 	LOG_DBG("push: pdu %p len %d cb %p userdata %p", pdu, pdu->len, cb, user_data);
 
-	k_fifo_put(&le_chan->tx_queue, net_buf_take(&pdu));
-
-	raise_data_ready(le_chan); /* tis just a flag */
-
-	return 0;		/* look ma, no failures */
+	return chan_queue(le_chan, &pdu);
 }
 
 /* L2CAP channel wants to send a PDU */
@@ -1903,6 +1964,7 @@ static void le_ecred_reconf_rsp(struct bt_l2cap *l2cap, uint8_t ident,
 static struct bt_l2cap_le_chan *l2cap_remove_rx_cid(struct bt_conn *conn,
 						    uint16_t cid)
 {
+	struct bt_l2cap_le_chan *found = NULL;
 	struct bt_l2cap_chan *chan;
 	sys_snode_t *prev = NULL;
 
@@ -1911,16 +1973,22 @@ static struct bt_l2cap_le_chan *l2cap_remove_rx_cid(struct bt_conn *conn,
 		return NULL;
 	}
 
+	/* chan_queue() checks this list under the host lock */
+	bt_dev_lock();
+
 	SYS_SLIST_FOR_EACH_CONTAINER(&conn->channels, chan, node) {
 		if (BT_L2CAP_LE_CHAN(chan)->rx.cid == cid) {
 			sys_slist_remove(&conn->channels, prev, &chan->node);
-			return BT_L2CAP_LE_CHAN(chan);
+			found = BT_L2CAP_LE_CHAN(chan);
+			break;
 		}
 
 		prev = &chan->node;
 	}
 
-	return NULL;
+	bt_dev_unlock();
+
+	return found;
 }
 
 static void le_disconn_req(struct bt_l2cap *l2cap, uint8_t ident,
@@ -2435,7 +2503,12 @@ static void l2cap_chan_shutdown(struct bt_l2cap_chan *chan)
 
 	LOG_DBG("chan %p", chan);
 
+	/* chan_queue() checks this under the host lock, so an SDU is either
+	 * queued before it is set, and freed below, or refused
+	 */
+	bt_dev_lock();
 	atomic_set_bit(chan->status, BT_L2CAP_STATUS_SHUTDOWN);
+	bt_dev_unlock();
 
 	/* Destroy segmented SDU if it exists */
 	if (le_chan->_sdu) {
@@ -3089,7 +3162,8 @@ static int l2cap_ecred_init(struct bt_conn *conn,
 int bt_l2cap_ecred_chan_connect(struct bt_conn *conn,
 				struct bt_l2cap_chan **chan, uint16_t psm)
 {
-	int i, err;
+	struct net_buf *buf;
+	int n, err;
 
 	LOG_DBG("conn %p chan %p psm 0x%04x", conn, chan, psm);
 
@@ -3097,12 +3171,57 @@ int bt_l2cap_ecred_chan_connect(struct bt_conn *conn,
 		return -EINVAL;
 	}
 
-	/* Init non-null channels */
-	for (i = 0; i < BT_L2CAP_ECRED_CHAN_MAX_PER_REQ; i++) {
-		if (!chan[i]) {
+	for (n = 0; n < BT_L2CAP_ECRED_CHAN_MAX_PER_REQ; n++) {
+		if (chan[n] == NULL) {
 			break;
 		}
+	}
 
+	if (n == 0) {
+		return -EINVAL;
+	}
+
+	/* Wait for the request before the channels are added: disconnect
+	 * processing could free them while the caller waits with them added
+	 */
+	buf = bt_l2cap_ecred_conn_req_alloc(n);
+	if (buf == NULL) {
+		return -ENOMEM;
+	}
+
+	bt_dev_lock();
+	err = bt_l2cap_ecred_chan_connect_req(conn, chan, psm, buf);
+	bt_dev_unlock();
+
+	return err;
+}
+
+int bt_l2cap_ecred_chan_connect_req(struct bt_conn *conn, struct bt_l2cap_chan **chan, uint16_t psm,
+				    struct net_buf *buf)
+{
+	int i, n, err;
+
+	for (n = 0; n < BT_L2CAP_ECRED_CHAN_MAX_PER_REQ; n++) {
+		if (chan[n] == NULL) {
+			break;
+		}
+	}
+
+	if (n == 0) {
+		err = -EINVAL;
+		goto unref;
+	}
+
+	/* Disconnect processing has removed the channels of the connection
+	 * already, or removes them under the host lock once they are added
+	 */
+	if (conn->state != BT_CONN_CONNECTED) {
+		err = -ENOTCONN;
+		goto unref;
+	}
+
+	/* Init non-null channels */
+	for (i = 0; i < n; i++) {
 		err = l2cap_ecred_init(conn, BT_L2CAP_LE_CHAN(chan[i]), psm);
 		if (err < 0) {
 			i--;
@@ -3110,16 +3229,16 @@ int bt_l2cap_ecred_chan_connect(struct bt_conn *conn,
 		}
 	}
 
-	return l2cap_ecred_conn_req(chan, i);
+	l2cap_ecred_conn_req_send(chan, n, buf);
+
+	return 0;
 fail:
 	/* Remove channels added */
 	for (; i >= 0; i--) {
-		if (!chan[i]) {
-			continue;
-		}
-
 		bt_l2cap_chan_remove(conn, chan[i]);
 	}
+unref:
+	net_buf_unref(buf);
 
 	return err;
 }
@@ -3402,6 +3521,7 @@ __maybe_unused static bool user_data_not_empty(const struct net_buf *buf)
 static int bt_l2cap_dyn_chan_send(struct bt_l2cap_le_chan *le_chan, struct net_buf *buf)
 {
 	uint16_t sdu_len = buf->len;
+	int err;
 
 	LOG_DBG("chan %p buf %p", le_chan, buf);
 
@@ -3458,13 +3578,13 @@ static int bt_l2cap_dyn_chan_send(struct bt_l2cap_le_chan *le_chan, struct net_b
 	 */
 	net_buf_push_le16(buf, sdu_len);
 
-	/* Put buffer on TX queue */
-	k_fifo_put(&le_chan->tx_queue, net_buf_take(&buf));
+	err = chan_queue(le_chan, &buf);
+	if (err != 0) {
+		/* The caller keeps the SDU as it was given */
+		(void)net_buf_pull_le16(buf);
+	}
 
-	/* Always process the queue in the same context */
-	raise_data_ready(le_chan);
-
-	return 0;
+	return err;
 }
 #endif /* CONFIG_BT_L2CAP_DYNAMIC_CHANNEL */
 
@@ -3479,6 +3599,8 @@ static void l2cap_fixed_chan_sent_cb(struct bt_conn *conn, void *user_data, int 
 
 int bt_l2cap_chan_send(struct bt_l2cap_chan *chan, struct net_buf *buf)
 {
+	struct bt_conn *conn;
+
 	if (!buf || !chan) {
 		return -EINVAL;
 	}
@@ -3490,7 +3612,9 @@ int bt_l2cap_chan_send(struct bt_l2cap_chan *chan, struct net_buf *buf)
 		return -EINVAL;
 	}
 
-	if (!chan->conn || chan->conn->state != BT_CONN_CONNECTED) {
+	/* Read once: disconnection clears it on another thread */
+	conn = chan->conn;
+	if (conn == NULL || conn->state != BT_CONN_CONNECTED) {
 		return -ENOTCONN;
 	}
 
@@ -3498,7 +3622,7 @@ int bt_l2cap_chan_send(struct bt_l2cap_chan *chan, struct net_buf *buf)
 		return -ESHUTDOWN;
 	}
 
-	if (bt_conn_is_br(chan->conn)) {
+	if (bt_conn_is_br(conn)) {
 		return bt_l2cap_br_chan_send_cb(chan, buf, NULL, NULL);
 	}
 

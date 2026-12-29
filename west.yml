@@ -235,7 +235,7 @@ manifest:
         - hal
     - name: hal_renesas
       path: modules/hal/renesas
-      revision: 0c0beea010e78899c8ffbfd995cbfe50d3e6595e
+      revision: e1929859dfdc3db9810910210fd6c5ae24826aa4
       groups:
         - hal
     - name: hal_rpi_pico
@@ -330,7 +330,7 @@ manifest:
       groups:
         - crypto
     - name: mcuboot
-      revision: 725d63c9d5bc1bb572d802e7a768daf504186daf
+      revision: d7a6b3d9f4e3c3781c27bf7b6c401fff9c6d4b46
       path: bootloader/mcuboot
       groups:
         - bootloader
@@ -362,7 +362,7 @@ manifest:
       revision: 01032a8a7bdfdd541686f5dfa3671e602b9fcbff
       path: modules/lib/open-amp
     - name: openthread
-      revision: 4a8d33459567cc611bf9d4d810c2201a24a64d84
+      revision: 123c5b2022d04122e9fbb42fce4999b5f73b540e
       path: modules/lib/openthread
     - name: percepio
       path: modules/debug/percepio
